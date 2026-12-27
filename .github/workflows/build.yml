@@ -1,0 +1,33 @@
+name: Build native mods
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+  repository_dispatch: { types: [horizon-updated] }
+permissions: { contents: read, pages: write, id-token: write }
+concurrency: { group: pages, cancel-in-progress: true }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: Lechoucrouto/horizon-web-pages, ref: web, path: horizon }
+      - run: sudo apt-get update && sudo apt-get install -y binaryen
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: nightly-2026-10-14, targets: wasm32-unknown-unknown, components: rust-src }
+      - run: cargo install wasm-bindgen-cli --version 0.2.129
+      - run: >-
+          cargo install --git https://github.com/horizon-rust/horizon-mixins
+          --rev 4b21053b491513f3991272cca1898e39889de06c --locked horizon-mixins-cli
+      # The mixin tool resolves the game's crates offline.
+      - run: cargo fetch --locked --manifest-path horizon/Cargo.toml
+      - run: python3 build.py
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: site }
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: { name: github-pages, url: "${{ steps.d.outputs.page_url }}" }
+    steps:
+      - id: d
+        uses: actions/deploy-pages@v4
