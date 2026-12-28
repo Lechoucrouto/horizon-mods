@@ -1,0 +1,29 @@
+[mod]
+id = "starwyrm"
+version = "1.0.0"
+priority = 100
+
+[[module]]
+id = "runtime"
+file = "crates/horizon-client/src/game.rs"
+name = "starwyrm"
+source = "runtime.rs"
+
+[[injection]]
+id = "keys"
+kind = "HEAD"
+target = "horizon_client::game::play_input::Game<'_>::mapped_key"
+helper = "key.rs"
+bindings = [
+    { name = "game", ty = "&mut crate::game::Game<'_>", value = "self" },
+    { name = "raw", ty = "winit::keyboard::KeyCode", value = "raw" },
+    { name = "pressed", ty = "bool", value = "pressed" },
+    { name = "repeat", ty = "bool", value = "repeat" },
+]
+
+[[injection]]
+id = "frame"
+kind = "HEAD"
+target = "horizon_client::game::extras::overlays::Game<'_>::draw_overlays"
+helper = "frame.rs"
+bindings = [{ name = "game", ty = "&mut crate::game::Game<'_>", value = "self" }]
