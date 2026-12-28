@@ -25,6 +25,13 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
         return;
     };
     let mut wyrm = WYRM.lock().unwrap_or_else(|e| e.into_inner());
+    // Says the key arrived, whatever the graphics card then does.
+    if key == KeyCode::KeyY {
+        let state = if wyrm.is_some() { "leaving" } else { "summoned" };
+        game.send_overlay_message(horizon_client::text::Text::literal(format!(
+            "Starwyrm {state} (build 3)"
+        )));
+    }
     match (key, wyrm.as_mut()) {
         (KeyCode::KeyY, None) => {
             *wyrm = Some(Wyrm {
