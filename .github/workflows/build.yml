@@ -21,6 +21,14 @@ jobs:
           --rev 4b21053b491513f3991272cca1898e39889de06c --locked horizon-mixins-cli
       # The mixin tool resolves the game's crates offline.
       - run: cargo fetch --locked --manifest-path horizon/Cargo.toml
+      # What earlier runs built: unchanged mods and compiled dependencies.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            work/built
+            work/target
+          key: mods-${{ github.run_id }}
+          restore-keys: mods-
       - run: python3 build.py
       - uses: actions/upload-pages-artifact@v3
         with: { path: site }

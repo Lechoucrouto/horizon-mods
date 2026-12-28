@@ -46,10 +46,10 @@ fn path(t: f64) -> [f64; 3] {
     let rise = (t / 4.0).clamp(0.0, 1.0);
     let ease = rise * rise * (3.0 - 2.0 * rise);
     let a = t * 0.55;
-    let radius = 4.0 + 18.0 * ease + 4.0 * (t * 0.31).sin();
+    let radius = 4.0 + 12.0 * ease + 3.0 * (t * 0.31).sin();
     [
         a.cos() * radius,
-        -4.0 + 20.0 * ease + 4.0 * (t * 0.73).sin(),
+        -4.0 + 15.0 * ease + 4.0 * (t * 0.73).sin(),
         a.sin() * radius + 5.0 * (t * 0.47).sin(),
     ]
 }
@@ -78,7 +78,7 @@ pub(super) fn frame(game: &mut Game<'_>) {
                 let u = i as f32 / (SPINE - 1) as f32;
                 // Neck, a heavy chest, then a long thinning tail.
                 let chest = (-((u - 0.22) * 7.0).powi(2)).exp();
-                let radius = 0.45 * (1.0 - u) + 0.08 + 0.85 * chest;
+                let radius = 0.85 * (1.0 - u) + 0.14 + 1.35 * chest;
                 (at(age - i as f64 * 0.075), radius)
             })
             .collect();
@@ -141,22 +141,49 @@ fn noise(p: vec3<f32>) -> f32 {
 fn nebula(t: f32) -> vec3<f32> {
     return 0.55 + 0.45 * cos(6.28318 * (vec3<f32>(0.0, 0.33, 0.62) + t));
 }
-fn capsule(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, ra: f32, rb: f32) -> f32 {
-    let ab = b - a;
-    let h = clamp(dot(p - a, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
-    return length(p - a - ab * h) - mix(ra, rb, h);
+// Ray against a capsule, from the eye along `d`: the distance, or -1.
+fn hit_capsule(d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) -> f32 {
+    let ba = b - a;
+    let oa = -a;
+    let baba = max(dot(ba, ba), 0.0001);
+    let bard = dot(ba, d);
+    let baoa = dot(ba, oa);
+    let rdoa = dot(d, oa);
+    let qa = baba - bard * bard;
+    let qb = baba * rdoa - baoa * bard;
+    let qc = baba * dot(oa, oa) - baoa * baoa - r * r * baba;
+    var h = qb * qb - qa * qc;
+    if (h < 0.0) { return -1.0; }
+    let t = (-qb - sqrt(h)) / max(qa, 0.0001);
+    let y = baoa + t * bard;
+    if (y > 0.0 && y < baba) { return t; }
+    let oc = select(-b, oa, y <= 0.0);
+    let hb = dot(d, oc);
+    h = hb * hb - (dot(oc, oc) - r * r);
+    if (h < 0.0) { return -1.0; }
+    return -hb - sqrt(h);
 }
-fn triangle(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> f32 {
-    let ba = b - a; let pa = p - a; let cb = c - b; let pb = p - b; let ac = a - c; let pc = p - c;
-    let n = cross(ba, ac);
-    let inside = sign(dot(cross(ba, n), pa)) + sign(dot(cross(cb, n), pb)) + sign(dot(cross(ac, n), pc));
-    if (inside < 2.0) {
-        let e0 = ba * clamp(dot(ba, pa) / dot(ba, ba), 0.0, 1.0) - pa;
-        let e1 = cb * clamp(dot(cb, pb) / dot(cb, cb), 0.0, 1.0) - pb;
-        let e2 = ac * clamp(dot(ac, pc) / dot(ac, ac), 0.0, 1.0) - pc;
-        return sqrt(min(min(dot(e0, e0), dot(e1, e1)), dot(e2, e2)));
-    }
-    return abs(dot(n, pa)) / length(n);
+// Ray against a triangle: the distance, or -1.
+fn hit_triangle(d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> f32 {
+    let e1 = b - a;
+    let e2 = c - a;
+    let p = cross(d, e2);
+    let det = dot(e1, p);
+    if (abs(det) < 0.00001) { return -1.0; }
+    let s = -a;
+    let u = dot(s, p) / det;
+    let q = cross(s, e1);
+    let v = dot(d, q) / det;
+    if (u < 0.0 || v < 0.0 || u + v > 1.0) { return -1.0; }
+    return dot(e2, q) / det;
+}
+// How near the ray passes to a segment.
+fn pass_distance(d: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> f32 {
+    let ab = b - a;
+    let along = dot(ab, d);
+    let k = clamp((dot(a, d) * along - dot(a, ab)) / max(dot(ab, ab) - along * along, 0.0001), 0.0, 1.0);
+    let c = a + ab * k;
+    return length(c - d * max(dot(c, d), 0.0));
 }
 struct Frame { head: vec3<f32>, forward: vec3<f32>, side: vec3<f32>, up: vec3<f32>,
     root: vec3<f32>, wing_side: vec3<f32>, flap: f32 }
@@ -171,41 +198,74 @@ fn frame() -> Frame {
     f.flap = sin(fx.data[0].x * 3.1);
     return f;
 }
-// Distance to the dragon; .y is 1 on wing membrane.
-fn dragon(p: vec3<f32>, f: Frame) -> vec2<f32> {
-    var d = 1000.0;
-    for (var i = 0; i < SPINE - 1; i++) {
-        let a = fx.points[i]; let b = fx.points[i + 1];
-        let k = capsule(p, a.xyz, b.xyz, a.w, b.w);
-        // Smooth union, so the body is one piece.
-        let h = clamp(0.5 + 0.5 * (k - d) / 0.3, 0.0, 1.0);
-        d = mix(k, d, h) - 0.3 * h * (1.0 - h);
+struct Hit { t: f32, normal: vec3<f32>, wing: f32 }
+fn near_sphere(d: vec3<f32>, c: vec3<f32>, r: f32) -> bool {
+    let b = dot(c, d);
+    return b > -r && b * b - dot(c, c) + r * r > 0.0;
+}
+fn solid(hit: ptr<function, Hit>, d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) {
+    let t = hit_capsule(d, a, b, r);
+    if (t > 0.0 && t < (*hit).t) {
+        let p = d * t;
+        let ab = b - a;
+        let k = clamp(dot(p - a, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
+        *hit = Hit(t, normalize(p - a - ab * k), 0.0);
+    }
+}
+fn membrane(hit: ptr<function, Hit>, d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) {
+    let t = hit_triangle(d, a, b, c);
+    if (t > 0.0 && t < (*hit).t) {
+        let n = normalize(cross(b - a, c - a));
+        *hit = Hit(t, n * -sign(dot(n, d)), 1.0);
+    }
+}
+// The nearest part of the dragon on the ray, and the aura it passes through.
+fn dragon(d: vec3<f32>, f: Frame, surface: f32, glow: ptr<function, f32>) -> Hit {
+    var hit = Hit(surface, vec3<f32>(0.0), 0.0);
+    // The body, six segments at a time, skipped where the ray is nowhere near.
+    for (var g = 0; g < SPINE - 1; g += 6) {
+        let last = min(g + 6, SPINE - 1);
+        let mid = fx.points[(g + last) / 2].xyz;
+        let reach = max(distance(mid, fx.points[g].xyz), distance(mid, fx.points[last].xyz)) + 3.0;
+        if (!near_sphere(d, mid, reach)) { continue; }
+        for (var i = g; i < last; i++) {
+            let a = fx.points[i];
+            let b = fx.points[i + 1];
+            solid(&hit, d, a.xyz, b.xyz, (a.w + b.w) * 0.5);
+            let off = max(pass_distance(d, a.xyz, b.xyz) - a.w, 0.0);
+            *glow += exp(-off * 2.4) * 0.07;
+        }
     }
     let h = f.head;
-    // Skull, jaw and swept horns.
-    d = min(d, capsule(p, h, h + f.forward * 1.5 + f.up * 0.05, 0.55, 0.18));
-    d = min(d, capsule(p, h - f.up * 0.3, h + f.forward * 1.2 - f.up * 0.55, 0.25, 0.08));
-    for (var s = -1.0; s < 2.0; s += 2.0) {
-        let base = h + f.side * s * 0.35 + f.up * 0.3;
-        d = min(d, capsule(p, base, base - f.forward * 1.4 + f.side * s * 0.5 + f.up * 0.8, 0.14, 0.02));
+    if (near_sphere(d, h, 6.0)) {
+        solid(&hit, d, h, h + f.forward * 1.0, 1.05);
+        solid(&hit, d, h + f.forward * 1.0, h + f.forward * 2.6, 0.55);
+        solid(&hit, d, h - f.up * 0.65, h + f.forward * 2.2 - f.up * 1.2, 0.28);
+        for (var s = -1.0; s < 2.0; s += 2.0) {
+            let base = h + f.side * s * 0.65 + f.up * 0.6;
+            solid(&hit, d, base, base - f.forward * 3.0 + f.side * s * 1.1 + f.up * 1.7, 0.18);
+        }
     }
-    var wing = 1000.0;
-    for (var s = -1.0; s < 2.0; s += 2.0) {
-        let out = f.wing_side * s;
+    if (near_sphere(d, f.root, 22.0)) {
         let back = normalize(fx.points[14].xyz - f.root);
         let lift = vec3<f32>(0.0, f.flap, 0.0);
-        let elbow = f.root + out * 4.0 + lift * 2.0 - back * 0.8;
-        let tip = f.root + out * 10.0 + lift * 4.5 + back * 1.5;
-        let mid = f.root + out * 6.0 + lift * 1.6 + back * 4.5;
         let hip = fx.points[15].xyz;
-        d = min(d, capsule(p, f.root, elbow, 0.3, 0.16));
-        d = min(d, capsule(p, elbow, tip, 0.16, 0.03));
-        d = min(d, capsule(p, elbow, mid, 0.08, 0.02));
-        wing = min(wing, min(triangle(p, f.root, elbow, hip), min(triangle(p, elbow, mid, hip),
-            triangle(p, elbow, tip, mid))) - 0.04);
+        for (var s = -1.0; s < 2.0; s += 2.0) {
+            let out = f.wing_side * s;
+            let elbow = f.root + out * 6.5 + lift * 3.2 - back * 1.3;
+            let tip = f.root + out * 16.0 + lift * 7.0 + back * 2.4;
+            let mid = f.root + out * 9.5 + lift * 2.6 + back * 7.0;
+            let rear = f.root + out * 4.8 + lift * 1.3 + back * 6.0;
+            solid(&hit, d, f.root, elbow, 0.5);
+            solid(&hit, d, elbow, tip, 0.2);
+            solid(&hit, d, elbow, mid, 0.12);
+            membrane(&hit, d, f.root, elbow, rear);
+            membrane(&hit, d, f.root, rear, hip);
+            membrane(&hit, d, elbow, mid, rear);
+            membrane(&hit, d, elbow, tip, mid);
+        }
     }
-    if (wing < d) { return vec2<f32>(wing, 1.0); }
-    return vec2<f32>(d, 0.0);
+    return hit;
 }
 
 @fragment
@@ -233,7 +293,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             var curtain = noise(vec3<f32>(q * 1.6 + vec2<f32>(age * 0.08, 0.0), age * 0.05));
             curtain += 0.5 * noise(vec3<f32>(q * 4.0, age * 0.2));
             let ribbon = pow(max(1.0 - abs(curtain - 0.75) * 3.0, 0.0), 3.0);
-            light += nebula(curtain * 0.6 + 0.45) * ribbon * 0.55 * smoothstep(0.02, 0.3, dir.y);
+            let hue = mix(vec3<f32>(0.1, 1.0, 0.65), vec3<f32>(0.55, 0.2, 1.0), smoothstep(0.55, 0.95, curtain + dir.y * 0.3));
+            light += hue * ribbon * 0.45 * smoothstep(0.02, 0.3, dir.y);
         }
         light *= smoothstep(0.0, 2.0, age) * fade;
     }
@@ -257,55 +318,32 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
-    // The dragon: march only where the ray passes near its body.
-    var lo = 1000000.0;
-    var hi = -1000000.0;
-    for (var i = 0; i < SPINE; i += 3) {
-        let c = fx.points[i].xyz;
-        var reach = 3.0;
-        if (i >= 6 && i <= 15) { reach = 12.0; }
-        let b = dot(c, dir);
-        let h = b * b - dot(c, c) + reach * reach;
-        if (h > 0.0) { lo = min(lo, b - sqrt(h)); hi = max(hi, b + sqrt(h)); }
-    }
-    if (hi > 0.0) {
+    // The dragon.
+    {
         let f = frame();
-        var t = max(lo, 0.1);
         var glow = 0.0;
-        for (var i = 0; i < 80; i++) {
-            if (t > min(hi, surface)) { break; }
-            let p = dir * t;
-            let d = dragon(p, f);
-            if (d.x < 0.02 + t * 0.001) {
-                let e = vec2<f32>(0.04, 0.0);
-                let n = normalize(vec3<f32>(
-                    dragon(p + e.xyy, f).x - dragon(p - e.xyy, f).x,
-                    dragon(p + e.yxy, f).x - dragon(p - e.yxy, f).x,
-                    dragon(p + e.yyx, f).x - dragon(p - e.yyx, f).x));
-                let rim = pow(1.0 - abs(dot(n, dir)), 2.0);
-                // Stars fixed to the body, so it looks cut out of the night.
-                let skin = (p - f.root) * 7.0;
-                let speck = step(0.975, hash(floor(skin)));
-                let cloud = noise((p - f.root) * 0.7 + vec3<f32>(age * 0.3));
-                let tone = nebula(cloud * 0.7 + age * 0.03);
-                var colour = tone * (0.06 + 0.22 * cloud * cloud) + tone * rim * 1.3 + vec3<f32>(speck);
-                // Light running down the spine.
-                let pulse = pow(0.5 + 0.5 * sin(length(p - f.head) * 2.2 - age * 7.0), 8.0);
-                colour += nebula(0.55) * pulse * 0.5;
-                if (d.y > 0.5) { colour = colour * 0.75 + tone * pulse * 0.4; }
-                for (var s = -1.0; s < 2.0; s += 2.0) {
-                    let eye = f.head + f.forward * 0.55 + f.side * s * 0.42 + f.up * 0.2;
-                    colour += vec3<f32>(1.0, 0.85, 0.3) * exp(-length(p - eye) * 9.0) * 4.0;
-                }
-                let cover = select(1.0, 0.82, d.y > 0.5) * fade;
-                light = mix(light, colour, cover);
-                dim = mix(dim, 1.0, cover);
-                break;
+        let hit = dragon(dir, f, surface, &glow);
+        if (hit.t < surface) {
+            let p = dir * hit.t;
+            let rim = pow(1.0 - abs(dot(hit.normal, dir)), 2.0);
+            // Stars fixed to the body, so it looks cut out of the night.
+            let speck = step(0.975, hash(floor((p - f.root) * 7.0)));
+            let cloud = noise((p - f.root) * 0.7 + vec3<f32>(age * 0.3));
+            let tone = nebula(cloud * 0.7 + age * 0.03);
+            var colour = tone * (0.08 + 0.3 * cloud * cloud) + tone * rim * 1.3 + vec3<f32>(speck);
+            // Light running down the spine.
+            let pulse = pow(0.5 + 0.5 * sin(length(p - f.head) * 2.2 - age * 7.0), 8.0);
+            colour += nebula(0.55) * pulse * 0.5;
+            if (hit.wing > 0.5) { colour = colour * 0.6 + tone * (0.15 + pulse * 0.35); }
+            for (var s = -1.0; s < 2.0; s += 2.0) {
+                let eye = f.head + f.forward * 1.1 + f.side * s * 0.95 + f.up * 0.45;
+                colour += vec3<f32>(1.0, 0.85, 0.3) * exp(-length(p - eye) * 3.5) * 4.0;
             }
-            glow += exp(-d.x * 2.6) * 0.012 * min(d.x + 0.1, 1.0);
-            t += max(d.x * 0.8, 0.03);
+            let cover = select(1.0, 0.85, hit.wing > 0.5) * fade;
+            light = mix(light, colour, cover);
+            dim = mix(dim, 1.0, cover);
         }
-        light += nebula(0.5 + 0.1 * sin(age)) * glow * 2.2 * fade;
+        light += nebula(0.5 + 0.1 * sin(age)) * min(glow, 1.0) * 0.8 * fade;
     }
 
     // Stardust shed along the tail.

@@ -14,12 +14,29 @@ ASSETS = "../../horizon-web-pages/"
 shutil.rmtree(site, ignore_errors=True)
 site.mkdir()
 catalog = []
+# A mod is only rebuilt when it, this script or Horizon has changed.
+built = work / "built"
+built.mkdir(parents=True, exist_ok=True)
+game = subprocess.run(["git", "-C", str(horizon), "rev-parse", "HEAD"], check=True,
+                      capture_output=True, text=True).stdout.strip()
+used = set()
 for mod in sorted(p for p in (root / "mods").iterdir() if p.is_dir()):
     try:
         if not re.fullmatch(r"[a-z0-9-]+", mod.name):
             raise ValueError("folder names are lower-case letters, digits and hyphens")
         info = json.loads((mod / "mod.json").read_text())
         only, stage, dist = work / "only", work / "stage", site / mod.name
+        key = hashlib.sha256(game.encode() + Path(__file__).read_bytes())
+        for file in sorted(p for p in mod.rglob("*") if p.is_file()):
+            key.update(file.relative_to(root).as_posix().encode() + b"\0" + file.read_bytes())
+        kept = built / key.hexdigest()
+        entry = {"id": mod.name, "name": info["name"], "description": info.get("description", "")}
+        if kept.is_dir():
+            shutil.copytree(kept, dist)
+            catalog.append(entry)
+            used.add(kept.name)
+            print(f"{mod.name}: unchanged, reused")
+            continue
         shutil.rmtree(only, ignore_errors=True)
         shutil.copytree(mod, only / mod.name)
         subprocess.run([mixins, "apply", "--workspace", str(horizon), "--mods", str(only),
@@ -33,10 +50,15 @@ for mod in sorted(p for p in (root / "mods").iterdir() if p.is_dir()):
         files = ("pkg/horizon-client_bg.wasm", "pkg/horizon-client.js", "main.js", "worker.js")
         hashes = {f: hashlib.sha256((dist / f).read_bytes()).hexdigest()[:16] for f in files}
         (dist / "build.json").write_text(json.dumps(hashes))
-        catalog.append({"id": mod.name, "name": info["name"], "description": info.get("description", "")})
+        shutil.copytree(dist, kept)
+        catalog.append(entry)
+        used.add(kept.name)
     except Exception as error:
         print(f"::warning::mod {mod.name} left out: {error}", file=sys.stderr)
         shutil.rmtree(site / mod.name, ignore_errors=True)
+for old in built.iterdir():
+    if old.name not in used:
+        shutil.rmtree(old)
 (site / "catalog.json").write_text(json.dumps(catalog, indent=1))
 (site / ".nojekyll").touch()
 print(f"built {len(catalog)} mod(s)")
