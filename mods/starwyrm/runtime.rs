@@ -15,7 +15,7 @@ const STRAIGHT: f64 = 4.5;
 const ARRIVE: f64 = 7.0;
 /// The crater: how far out, how deep, how high it clears, and blocks a tick.
 const CRATER: (f64, f64, f64) = (24.0, 15.0, 14.0);
-const PER_TICK: usize = 1500;
+const PER_TICK: usize = 25000;
 const DEPART: f64 = 7.5;
 /// The supernova gathers for this long, then lasts until `NOVA_END`.
 const BLAST: f32 = 1.8;
@@ -209,7 +209,7 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
     game.send_overlay_message(Text::literal(message));
 }
 
-const CRATER_SCALE: f64 = 5.0;
+const CRATER_SCALE: f64 = 15.0;
 
 /// Every block the blast reaches, the farthest first.
 fn crater(centre: [f64; 3]) -> Vec<Cell> {
