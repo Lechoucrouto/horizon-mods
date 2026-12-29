@@ -18,11 +18,6 @@ struct Wyrm {
 static WYRM: Mutex<Option<Wyrm>> = Mutex::new(None);
 
 pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
-    log::info!(
-        "Starwyrm got {key:?}: playing={} player={}",
-        game.screen == Screen::Playing,
-        game.player.is_some()
-    );
     if game.screen != Screen::Playing {
         return;
     }
@@ -31,14 +26,14 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
     };
     let mut wyrm = WYRM.lock().unwrap_or_else(|e| e.into_inner());
     // Says the key arrived, whatever the graphics card then does.
-    if key == KeyCode::KeyY {
+    if key == KeyCode::KeyB {
         let state = if wyrm.is_some() { "leaving" } else { "summoned" };
         game.send_overlay_message(horizon_client::text::Text::literal(format!(
-            "Starwyrm {state} (build 3)"
+            "Starwyrm {state}"
         )));
     }
     match (key, wyrm.as_mut()) {
-        (KeyCode::KeyY, None) => {
+        (KeyCode::KeyB, None) => {
             *wyrm = Some(Wyrm {
                 born: Instant::now(),
                 centre: [p.x, p.y, p.z],
@@ -46,7 +41,7 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
                 leaving: None,
             });
         }
-        (KeyCode::KeyY, Some(w)) => w.leaving = w.leaving.or(Some(Instant::now())),
+        (KeyCode::KeyB, Some(w)) => w.leaving = w.leaving.or(Some(Instant::now())),
         (KeyCode::KeyU, Some(w)) => w.nova = Some((Instant::now(), [p.x, p.y, p.z])),
         _ => {}
     }
@@ -67,8 +62,6 @@ fn path(t: f64) -> [f64; 3] {
 }
 
 pub(super) fn frame(game: &mut Game<'_>) {
-    static RUNNING: std::sync::Once = std::sync::Once::new();
-    RUNNING.call_once(|| log::info!("Starwyrm frame hook is running"));
     let mut guard = WYRM.lock().unwrap_or_else(|e| e.into_inner());
     let gone = guard
         .as_ref()
