@@ -26,7 +26,10 @@ id = "frame"
 kind = "HEAD"
 target = "horizon_client::game::extras::overlays::Game<'_>::draw_overlays"
 helper = "frame.rs"
-bindings = [{ name = "game", ty = "&mut crate::game::Game<'_>", value = "self" }]
+bindings = [
+    { name = "game", ty = "&mut crate::game::Game<'_>", value = "self" },
+    { name = "batch", ty = "&mut horizon_client::hud::HudBatch", value = "batch" },
+]
 
 [[injection]]
 id = "server-blasts"
@@ -34,3 +37,16 @@ kind = "HEAD"
 target = "horizon_client::game::extras::tool_swap::Game<'_>::tick_tool_swap"
 helper = "server.rs"
 bindings = [{ name = "game", ty = "&mut crate::game::Game<'_>", value = "self" }]
+
+# The menu takes clicks while it is open.
+[[injection]]
+id = "clicks"
+kind = "HEAD"
+cancellable = true
+target = "horizon_client::game::play_input::Game<'_>::play_mouse"
+helper = "click.rs"
+bindings = [
+    { name = "game", ty = "&mut crate::game::Game<'_>", value = "self" },
+    { name = "button", ty = "winit::event::MouseButton", value = "button" },
+    { name = "pressed", ty = "bool", value = "pressed" },
+]
