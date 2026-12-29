@@ -18,6 +18,11 @@ struct Wyrm {
 static WYRM: Mutex<Option<Wyrm>> = Mutex::new(None);
 
 pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
+    log::info!(
+        "Starwyrm got {key:?}: playing={} player={}",
+        game.screen == Screen::Playing,
+        game.player.is_some()
+    );
     if game.screen != Screen::Playing {
         return;
     }
@@ -62,6 +67,8 @@ fn path(t: f64) -> [f64; 3] {
 }
 
 pub(super) fn frame(game: &mut Game<'_>) {
+    static RUNNING: std::sync::Once = std::sync::Once::new();
+    RUNNING.call_once(|| log::info!("Starwyrm frame hook is running"));
     let mut guard = WYRM.lock().unwrap_or_else(|e| e.into_inner());
     let gone = guard
         .as_ref()
