@@ -397,8 +397,6 @@ struct Effect {
 @group(0) @binding(1) var depth: texture_depth_2d;
 const SPINE: i32 = 40;
 const BLAST: f32 = 1.8;
-const TAU: f32 = 6.2831853;
-
 // The portal's plane: what is behind it is still on the other side.
 var<private> clip_on: bool = false;
 var<private> clip_at: vec3<f32>;
@@ -417,49 +415,24 @@ fn unproject(uv: vec2<f32>, d: f32) -> vec3<f32> {
     return h.xyz / h.w;
 }
 fn hash(p: vec3<f32>) -> f32 {
-    let h = dot(p, vec3<f32>(127.1, 311.7, 74.7));
-    return fract(sin(h) * 43758.5453123);
+    return fract(sin(dot(p, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453);
 }
 fn noise(p: vec3<f32>) -> f32 {
     let i = floor(p);
     var f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    let n000 = hash(i);
-    let n100 = hash(i + vec3<f32>(1.0, 0.0, 0.0));
-    let n010 = hash(i + vec3<f32>(0.0, 1.0, 0.0));
-    let n110 = hash(i + vec3<f32>(1.0, 1.0, 0.0));
-    let n001 = hash(i + vec3<f32>(0.0, 0.0, 1.0));
-    let n101 = hash(i + vec3<f32>(1.0, 0.0, 1.0));
-    let n011 = hash(i + vec3<f32>(0.0, 1.0, 1.0));
-    let n111 = hash(i + vec3<f32>(1.0, 1.0, 1.0));
-    let nx00 = mix(n000, n100, f.x);
-    let nx10 = mix(n010, n110, f.x);
-    let nx01 = mix(n001, n101, f.x);
-    let nx11 = mix(n011, n111, f.x);
-    return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+    let a = mix(hash(i), hash(i + vec3<f32>(1.0, 0.0, 0.0)), f.x);
+    let b = mix(hash(i + vec3<f32>(0.0, 1.0, 0.0)), hash(i + vec3<f32>(1.0, 1.0, 0.0)), f.x);
+    let c = mix(hash(i + vec3<f32>(0.0, 0.0, 1.0)), hash(i + vec3<f32>(1.0, 0.0, 1.0)), f.x);
+    let d = mix(hash(i + vec3<f32>(0.0, 1.0, 1.0)), hash(i + vec3<f32>(1.0, 1.0, 1.0)), f.x);
+    return mix(mix(a, b, f.y), mix(c, d, f.y), f.z);
 }
-fn fbm3(p: vec3<f32>) -> f32 {
-    var v = 0.0;
-    var a = 0.55;
-    var q = p;
-    for (var i = 0; i < 3; i++) {
-        v += a * noise(q);
-        q = q * 2.07 + vec3<f32>(13.1, 7.7, 5.3);
-        a *= 0.48;
-    }
-    return v;
-}
-// Eclipse palette: crimson-ember -> gold -> glacial cyan -> deep indigo.
-fn prism_palette(t: f32) -> vec3<f32> {
-    let a = vec3<f32>(0.95, 0.26, 0.36);
-    let b = vec3<f32>(1.00, 0.76, 0.24);
-    let c = vec3<f32>(0.18, 0.92, 0.96);
-    let d = vec3<f32>(0.24, 0.16, 0.58);
-    let x = fract(t) * 4.0;
-    if (x < 1.0) { return mix(a, b, smoothstep(0.0, 1.0, x)); }
-    if (x < 2.0) { return mix(b, c, smoothstep(0.0, 1.0, x - 1.0)); }
-    if (x < 3.0) { return mix(c, d, smoothstep(0.0, 1.0, x - 2.0)); }
-    return mix(d, a, smoothstep(0.0, 1.0, x - 3.0));
+// A molten eclipse palette: ember, brass, and glacial cyan.
+fn nebula(t: f32) -> vec3<f32> {
+    let phase = 6.28318 * (vec3<f32>(0.02, 0.31, 0.57) + t);
+    let wave = 0.5 + 0.5 * cos(phase);
+    return mix(vec3<f32>(0.95, 0.12, 0.035), vec3<f32>(0.12, 0.78, 0.92), wave.y) * (0.72 + 0.28 * wave.z)
+        + vec3<f32>(0.18, 0.055, 0.025) * wave.x;
 }
 // Ray against a capsule, from the eye along `d`: the distance, or -1.
 fn hit_capsule(d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) -> f32 {
@@ -505,25 +478,20 @@ fn pass_distance(d: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> f32 {
     let c = a + ab * k;
     return length(c - d * max(dot(c, d), 0.0));
 }
-struct Frame {
-    head: vec3<f32>, forward: vec3<f32>, side: vec3<f32>, up: vec3<f32>,
-    root: vec3<f32>, wing_side: vec3<f32>, flap: f32,
-}
+struct Frame { head: vec3<f32>, forward: vec3<f32>, side: vec3<f32>, up: vec3<f32>,
+    root: vec3<f32>, wing_side: vec3<f32>, flap: f32 }
 fn frame() -> Frame {
     var f: Frame;
     f.head = fx.points[0].xyz;
     f.forward = normalize(fx.points[SPINE].xyz - f.head);
-    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(f.forward.y) > 0.99);
-    f.side = normalize(cross(f.forward, up_ref));
+    f.side = normalize(cross(f.forward, vec3<f32>(0.0, 1.0, 0.0)));
     f.up = cross(f.side, f.forward);
     f.root = fx.points[9].xyz;
-    let w_raw = fx.points[7].xyz - fx.points[11].xyz;
-    let w_cross = cross(w_raw, up_ref);
-    f.wing_side = select(normalize(w_cross), f.side, length(w_cross) < 0.0001);
-    f.flap = sin(fx.data[0].x * 3.6) * 0.85 + 0.15 * sin(fx.data[0].x * 7.2);
+    f.wing_side = normalize(cross(fx.points[7].xyz - fx.points[11].xyz, vec3<f32>(0.0, 1.0, 0.0)));
+    f.flap = sin(fx.data[0].x * 3.1);
     return f;
 }
-struct Hit { t: f32, normal: vec3<f32>, wing: f32, seg_k: f32 }
+struct Hit { t: f32, normal: vec3<f32>, wing: f32 }
 fn near_sphere(d: vec3<f32>, c: vec3<f32>, r: f32) -> bool {
     let b = dot(c, d);
     return b > -r && b * b - dot(c, c) + r * r > 0.0;
@@ -534,21 +502,20 @@ fn solid(hit: ptr<function, Hit>, d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f
         let p = d * t;
         let ab = b - a;
         let k = clamp(dot(p - a, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
-        *hit = Hit(t, normalize(p - a - ab * k), 0.0, k);
+        *hit = Hit(t, normalize(p - a - ab * k), 0.0);
     }
 }
 fn membrane(hit: ptr<function, Hit>, d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) {
     let t = hit_triangle(d, a, b, c);
     if (t > 0.0 && t < (*hit).t && !hidden(d * t)) {
         let n = normalize(cross(b - a, c - a));
-        let p = d * t;
-        let uv_k = fract((p.x + p.y + p.z) * 0.45);
-        *hit = Hit(t, n * -sign(dot(n, d)), 1.0, uv_k);
+        *hit = Hit(t, n * -sign(dot(n, d)), 1.0);
     }
 }
-// The nearest part of the leviathan on the ray, and the aura it passes through.
+// The nearest part of the dragon on the ray, and the aura it passes through.
 fn dragon(d: vec3<f32>, f: Frame, surface: f32, glow: ptr<function, f32>) -> Hit {
-    var hit = Hit(surface, vec3<f32>(0.0), 0.0, 0.0);
+    var hit = Hit(surface, vec3<f32>(0.0), 0.0);
+    // The body, six segments at a time, skipped where the ray is nowhere near.
     for (var g = 0; g < SPINE - 1; g += 6) {
         let last = min(g + 6, SPINE - 1);
         let mid = fx.points[(g + last) / 2].xyz;
@@ -557,37 +524,33 @@ fn dragon(d: vec3<f32>, f: Frame, surface: f32, glow: ptr<function, f32>) -> Hit
         for (var i = g; i < last; i++) {
             let a = fx.points[i];
             let b = fx.points[i + 1];
-            let rib = 1.0 + 0.16 * sin(f32(i) * 1.4);
-            solid(&hit, d, a.xyz, b.xyz, (a.w + b.w) * 0.5 * rib);
+            solid(&hit, d, a.xyz, b.xyz, (a.w + b.w) * 0.5);
             let off = max(pass_distance(d, a.xyz, b.xyz) - a.w, 0.0);
-            if (!hidden(a.xyz)) { *glow += exp(-off * 2.7) * 0.065; }
+            if (!hidden(a.xyz)) { *glow += exp(-off * 2.4) * 0.07; }
         }
     }
     let h = f.head;
-    if (near_sphere(d, h, 7.0)) {
-        solid(&hit, d, h, h + f.forward * 1.1, 1.08);
-        solid(&hit, d, h + f.forward * 1.1, h + f.forward * 2.9, 0.48);
-        solid(&hit, d, h - f.up * 0.65, h + f.forward * 2.3 - f.up * 1.25, 0.25);
+    if (near_sphere(d, h, 6.0)) {
+        solid(&hit, d, h, h + f.forward * 1.0, 1.05);
+        solid(&hit, d, h + f.forward * 1.0, h + f.forward * 2.6, 0.55);
+        solid(&hit, d, h - f.up * 0.65, h + f.forward * 2.2 - f.up * 1.2, 0.28);
         for (var s = -1.0; s < 2.0; s += 2.0) {
-            let base = h + f.side * s * 0.7 + f.up * 0.62;
-            let mid_horn = base - f.forward * 1.7 + f.side * s * 0.7 + f.up * 1.25;
-            let tip_horn = base - f.forward * 3.6 + f.side * s * 1.35 + f.up * 1.85;
-            solid(&hit, d, base, mid_horn, 0.24);
-            solid(&hit, d, mid_horn, tip_horn, 0.09);
+            let base = h + f.side * s * 0.65 + f.up * 0.6;
+            solid(&hit, d, base, base - f.forward * 3.0 + f.side * s * 1.1 + f.up * 1.7, 0.18);
         }
     }
-    if (near_sphere(d, f.root, 23.0)) {
+    if (near_sphere(d, f.root, 22.0)) {
         let back = normalize(fx.points[14].xyz - f.root);
         let lift = vec3<f32>(0.0, f.flap, 0.0);
         let hip = fx.points[15].xyz;
         for (var s = -1.0; s < 2.0; s += 2.0) {
             let out = f.wing_side * s;
-            let elbow = f.root + out * 6.8 + lift * 3.4 - back * 1.4;
-            let tip = f.root + out * 16.8 + lift * 7.4 + back * 2.6;
-            let mid = f.root + out * 10.0 + lift * 2.7 + back * 7.2;
-            let rear = f.root + out * 5.0 + lift * 1.3 + back * 6.2;
-            solid(&hit, d, f.root, elbow, 0.52);
-            solid(&hit, d, elbow, tip, 0.19);
+            let elbow = f.root + out * 7.2 + lift * 2.5 - back * 1.8;
+            let tip = f.root + out * 17.5 + lift * 5.2 + back * 3.8;
+            let mid = f.root + out * 10.2 + lift * 1.8 + back * 8.5;
+            let rear = f.root + out * 4.0 + lift * 0.8 + back * 7.2;
+            solid(&hit, d, f.root, elbow, 0.5);
+            solid(&hit, d, elbow, tip, 0.2);
             solid(&hit, d, elbow, mid, 0.12);
             membrane(&hit, d, f.root, elbow, rear);
             membrane(&hit, d, f.root, rear, hip);
@@ -611,150 +574,150 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let open = fx.data[0].w;
     clip_on = fx.data[1].x > 0.5;
     clip_at = fx.points[SPINE + 1].xyz;
-    let n_raw = fx.points[SPINE + 3].xyz - clip_at;
-    clip_n = select(vec3<f32>(0.0, 0.0, 1.0), normalize(n_raw), length(n_raw) > 0.0001);
-
+    clip_n = normalize(fx.points[SPINE + 3].xyz - clip_at);
     var light = vec3<f32>(0.0);
-    var dim = 0.42 * night;
+    // Night falls while it is here.
+    var dim = 0.45 * night;
 
-    // Sky: crisp starfield + banded eclipse corona arcs.
+    // The sky: a dark eclipse vault, with copper and cyan aurora ribbons.
     if (raw <= 0.0) {
-        dim = 0.85 * night;
+        dim = 0.8 * night;
         let cell = floor(dir * 185.0);
-        let h_star = hash(cell);
-        let twinkle = 0.55 + 0.45 * sin(age * 4.2 + h_star * 60.0);
-        let star = step(0.9955, h_star) * twinkle;
-        let star_tint = mix(vec3<f32>(0.75, 0.92, 1.0), vec3<f32>(1.0, 0.84, 0.55), fract(h_star * 19.3));
-        light += star_tint * star * 1.4;
-        if (dir.y > 0.01) {
-            let q = dir.xz / (dir.y + 0.18);
-            let wave = fbm3(vec3<f32>(q * 1.5 + vec2<f32>(age * 0.06, -age * 0.03), age * 0.04));
-            let bands = pow(abs(sin((wave * 5.0 + dir.y * 7.0 - age * 0.25) * 3.14159)), 6.0);
-            let hue = prism_palette(wave * 0.55 + dir.y * 0.45 + age * 0.02);
-            light += hue * bands * 0.48 * smoothstep(0.01, 0.35, dir.y);
+        let hstar = hash(cell);
+        let star = step(0.991, hstar) * (0.55 + 0.45 * sin(age * 2.2 + hstar * 55.0));
+        let star_tint = mix(vec3<f32>(0.35, 0.75, 1.0), vec3<f32>(1.0, 0.48, 0.18), step(0.72, hstar));
+        light += star_tint * star;
+        if (dir.y > 0.02) {
+            let q = dir.xz / (dir.y + 0.15);
+            var curtain = noise(vec3<f32>(q * 1.6 + vec2<f32>(age * 0.08, 0.0), age * 0.05));
+            curtain += 0.5 * noise(vec3<f32>(q * 4.0, age * 0.2));
+            let ribbon = pow(max(1.0 - abs(curtain - 0.75) * 3.0, 0.0), 3.0);
+            let hue = mix(vec3<f32>(1.0, 0.19, 0.045), vec3<f32>(0.08, 0.72, 1.0), smoothstep(0.48, 0.9, curtain + dir.y * 0.3));
+            light += hue * ribbon * 0.58 * smoothstep(0.02, 0.3, dir.y);
         }
         light *= night;
     }
 
-    // The leviathan.
+    // The dragon.
     {
         let f = frame();
         var glow = 0.0;
         let hit = dragon(dir, f, surface, &glow);
         if (hit.t < surface) {
             let p = dir * hit.t;
-            let fres = pow(1.0 - max(dot(hit.normal, -dir), 0.0), 2.4);
-            let scale_band = smoothstep(0.65, 0.98, abs(sin(hit.seg_k * TAU * 1.5 + length(p - f.root) * 1.8)));
-            let cloud = fbm3((p - f.root) * 0.55 + vec3<f32>(age * 0.22));
-            let tone = prism_palette(cloud * 0.65 + age * 0.025);
-            var colour = mix(vec3<f32>(0.05, 0.04, 0.11), tone, 0.45 + 0.55 * cloud);
-            colour += tone * fres * 1.45 + vec3<f32>(1.0, 0.92, 0.78) * scale_band * 0.22;
-
-            // Traveling harmonic pulse along the spine.
-            let dist_head = length(p - f.head);
-            let pulse = pow(0.5 + 0.5 * sin(dist_head * 2.5 - age * 8.0), 10.0);
-            colour += prism_palette(0.32 + dist_head * 0.03) * pulse * 0.65;
-
+            let rim = pow(1.0 - abs(dot(hit.normal, dir)), 2.8);
+            // Scale-like facets and scattered sparks across the hide.
+            let local = p - f.root;
+            let grain = noise(local * 1.15 + vec3<f32>(age * 0.08));
+            let scales = pow(1.0 - abs(fract(local.x * 1.7 + grain * 0.8) - 0.5) * 2.0, 7.0);
+            let speck = step(0.982, hash(floor(local * 9.0)));
+            let tone = nebula(grain * 0.72 + age * 0.018);
+            var colour = tone * (0.12 + 0.34 * grain * grain)
+                + vec3<f32>(0.95, 0.22, 0.055) * scales * 0.22
+                + tone * rim * 1.75 + vec3<f32>(speck);
+            // A hot filament travels beneath the scales.
+            let pulse = pow(0.5 + 0.5 * sin(length(p - f.head) * 1.65 - age * 5.5), 10.0);
+            colour += vec3<f32>(1.0, 0.48, 0.12) * pulse * 0.8;
             if (hit.wing > 0.5) {
-                let vein = smoothstep(0.86, 0.99, abs(sin(hit.seg_k * TAU * 3.0)));
-                colour = mix(colour * 0.55, tone * 1.2, 0.35 + 0.45 * fres) + vec3<f32>(0.25, 0.95, 1.0) * vein * 0.35;
+                colour = colour * 0.48 + tone * (0.18 + pulse * 0.28)
+                    + vec3<f32>(0.04, 0.55, 0.8) * scales * 0.25;
             }
             for (var s = -1.0; s < 2.0; s += 2.0) {
-                let eye = f.head + f.forward * 1.15 + f.side * s * 0.98 + f.up * 0.48;
-                colour += vec3<f32>(1.0, 0.78, 0.22) * exp(-length(p - eye) * 3.8) * 4.5;
+                let eye = f.head + f.forward * 1.1 + f.side * s * 0.95 + f.up * 0.45;
+                colour += vec3<f32>(0.1, 0.85, 1.0) * exp(-length(p - eye) * 3.5) * 5.0;
             }
-            let cover = select(1.0, 0.82, hit.wing > 0.5);
+            let cover = select(1.0, 0.85, hit.wing > 0.5);
             light = mix(light, colour, cover);
             dim = mix(dim, 1.0, cover);
         }
-        light += prism_palette(0.58 + 0.12 * sin(age * 1.3)) * min(glow, 1.0) * 0.78;
+        light += mix(vec3<f32>(1.0, 0.16, 0.035), vec3<f32>(0.08, 0.72, 1.0), 0.5 + 0.5 * sin(age * 0.7))
+            * min(glow, 1.0) * 0.95;
     }
 
-    // Helical motes shed along the tail.
-    for (var i = 6; i < SPINE; i += 2) {
+    // Stardust shed along the tail.
+    for (var i = 8; i < SPINE; i += 2) {
         let k = f32(i);
-        let spin = age * 2.4 + k * 0.7;
-        let orbit = vec3<f32>(cos(spin), sin(age * 1.3 + k) * 0.6 - 0.5, sin(spin)) * (0.45 + k * 0.04);
-        let c = fx.points[i].xyz + orbit;
+        let drift = vec3<f32>(sin(age * 1.7 + k), sin(age * 1.1 + k * 2.0) - 0.8, cos(age * 1.4 + k * 3.0));
+        let c = fx.points[i].xyz + drift * (0.3 + k * 0.05);
         let t = dot(c, dir);
         if (t > 0.0 && t < surface && !hidden(c)) {
             let d = length(dir * t - c);
-            light += prism_palette(k * 0.045 + age * 0.05) * (0.014 / (d * d + 0.011));
+            light += nebula(k * 0.05) * (0.012 / (d * d + 0.012));
         }
     }
 
-    // The portal: a 6-fold faceted rift with chromatic fringe.
+    // The portal: a torn disc onto deep space.
     if (open > 0.001) {
         let facing = dot(dir, clip_n);
         if (abs(facing) > 0.001) {
             let t = dot(clip_at, clip_n) / facing;
             if (t > 0.0 && t < surface) {
                 let rel = dir * t - clip_at;
-                let n_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(clip_n.y) > 0.99);
-                let side = normalize(cross(clip_n, n_ref));
-                let up_p = cross(side, clip_n);
-                let q = vec2<f32>(dot(rel, side), dot(rel, up_p));
+                let side = normalize(cross(clip_n, vec3<f32>(0.0, 1.0, 0.0)));
+                let q = vec2<f32>(dot(rel, side), dot(rel, cross(side, clip_n)));
                 let r = length(q);
                 let angle = atan2(q.y, q.x);
-                let facet = abs(cos(angle * 3.0 + age * 0.6));
+                // Cut from a circle of noise, so it joins up all the way round.
                 let around = vec2<f32>(cos(angle), sin(angle));
-                let ragged = noise(vec3<f32>(around * 5.0, age * 2.2)) * 1.2 + facet * 1.3;
-                let edge = (8.6 + ragged) * open;
-                let inside = 1.0 - smoothstep(edge - 0.45, edge, r);
-                if (dim <= 0.999) {
-                    let swirl_a = angle + r * 0.65 - age * 2.6;
-                    let arms = fbm3(vec3<f32>(vec2<f32>(cos(swirl_a), sin(swirl_a)) * 3.2, r * 0.4 - age * 1.4));
-                    let deep = step(0.982, hash(floor(vec3<f32>(q * 3.4 + vec2<f32>(age * 1.8, 0.0), 2.0))));
-                    let swirl = prism_palette(arms * 0.7 + 0.45) * pow(arms, 2.6) * 1.85 * smoothstep(0.0, 3.5, r);
-                    light = mix(light, swirl + vec3<f32>(0.85, 0.96, 1.0) * deep * 0.9, inside);
+                let ragged = noise(vec3<f32>(around * 5.0, age * 2.0)) * 2.0
+                    + noise(vec3<f32>(around * 13.0, age * 4.0)) * 0.85;
+                let edge = (8.0 + ragged - 1.4) * open;
+                let turn = angle - r * 0.72 + age * 1.8;
+                let arms = noise(vec3<f32>(vec2<f32>(cos(turn), sin(turn)) * 3.0, r * 0.45 - age * 1.5));
+                let inside = 1.0 - smoothstep(edge - 0.5, edge, r);
+                // Only in front of the body where the body is still behind it.
+                let covered = dim > 0.999;
+                if (!covered) {
+                    let deep = step(0.985, hash(floor(vec3<f32>(q * 3.0 + vec2<f32>(age * 2.0, 0.0), 1.0))));
+                    let swirl = mix(vec3<f32>(0.95, 0.12, 0.025), vec3<f32>(0.03, 0.7, 1.0), arms)
+                        * pow(max(arms, 0.0), 2.0) * 2.1 * smoothstep(0.0, 4.0, r);
+                    light = mix(light, swirl + vec3<f32>(deep) * 0.65, inside);
                     dim = mix(dim, 1.0, inside);
                 }
-                let rim_r = exp(-abs(r - (edge + 0.22)) * 2.6);
-                let rim_g = exp(-abs(r - edge) * 2.4);
-                let rim_b = exp(-abs(r - (edge - 0.22)) * 2.6);
-                let chroma = vec3<f32>(rim_r * 1.0, rim_g * 0.85, rim_b * 1.15);
-                light += chroma * 1.65 * open;
+                let rim = exp(-abs(r - edge) * 1.9) + exp(-abs(r - edge) * 0.45) * 0.35;
+                light += mix(vec3<f32>(1.0, 0.18, 0.035), vec3<f32>(0.12, 0.9, 1.0), arms) * rim * 1.9 * open;
             }
         }
     }
 
-    // Supernova: implosion sigil -> eclipse blast + radial scorch.
+    // Supernova.
     if (nova >= 0.0) {
         let ground = fx.points[SPINE + 2].xyz;
-        let star = ground + vec3<f32>(0.0, 5.2, 0.0);
+        let star = ground + vec3<f32>(0.0, 5.0, 0.0);
         let along = dot(star, dir);
         let miss = length(dir * max(along, 0.0) - star);
         let seen = along > 0.0 && along < surface + 6.0;
         if (nova < BLAST) {
+            // Gathering: the dragon feeds a new star and light falls into it.
             let k = nova / BLAST;
-            dim = max(dim, 0.58 * k);
+            dim = max(dim, 0.55 * k);
             let feed = pass_distance(dir, fx.points[0].xyz, star);
-            light += prism_palette(0.18 + k * 0.3) * exp(-feed * 4.5) * (0.65 + 0.35 * sin(nova * 44.0)) * k;
+            light += nebula(0.5) * exp(-feed * 4.0) * (0.6 + 0.4 * sin(nova * 40.0)) * k;
             if (seen) {
-                light += vec3<f32>(1.0, 0.9, 0.7) * (0.06 + k * k * 0.55) / (miss * miss / (0.28 + k) + 0.07);
+                light += vec3<f32>(1.0, 0.92, 0.8) * (0.05 + k * k * 0.5) / (miss * miss / (0.3 + k) + 0.08);
             }
             for (var i = 0; i < 48; i++) {
                 let n = f32(i);
                 let v = normalize(vec3<f32>(hash(vec3<f32>(n, 1.0, 0.0)), hash(vec3<f32>(n, 2.0, 0.0)), hash(vec3<f32>(n, 3.0, 0.0))) - 0.5);
-                let far = (1.0 - fract(k * 1.7 + hash(vec3<f32>(n, 4.0, 0.0)))) * 13.5;
+                let far = (1.0 - fract(k * 1.6 + hash(vec3<f32>(n, 4.0, 0.0)))) * 13.0;
                 let a = star + v * far;
                 if (length(a) < surface) {
-                    let d = pass_distance(dir, a, a + v * 1.7);
-                    light += prism_palette(n * 0.025) * exp(-d * 9.5) * k;
+                    let d = pass_distance(dir, a, a + v * 1.6);
+                    light += nebula(n * 0.021) * exp(-d * 9.0) * k;
                 }
             }
             if (raw > 0.0) {
                 let p = dir * surface;
                 let r = distance(p.xz, ground.xz);
                 let angle = atan2(p.z - ground.z, p.x - ground.x);
-                let ticks = step(0.62, fract(angle * 6.0 / TAU + nova * 0.35));
-                let ring = exp(-abs(r - (13.0 * (1.0 - k) + 1.0)) * 2.6) + exp(-abs(r - 7.0) * 3.2) * ticks;
-                light += prism_palette(0.12) * ring * k * 1.5 * step(abs(p.y - ground.y), 4.0);
+                let ring = exp(-abs(r - 13.0 * (1.0 - k) - 1.0) * 2.5) + exp(-abs(r - 7.0) * 3.0) * step(0.5, fract(angle * 3.82 + nova * 2.0));
+                light += nebula(0.12) * ring * k * 1.4 * step(abs(p.y - ground.y), 4.0);
             }
         } else {
             let b = nova - BLAST;
             let fading = 1.0 - smoothstep(4.5, 7.0, b);
-            let radius = 17.5 * (1.0 - exp(-b * 1.75)) + b * 1.65;
+            // The fireball: turbulent gas, marched only inside its sphere.
+            let radius = 17.0 * (1.0 - exp(-b * 1.7)) + b * 1.6;
             let h = along * along - dot(star, star) + radius * radius;
             if (h > 0.0) {
                 let enter = max(along - sqrt(h), 0.0);
@@ -763,66 +726,74 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     let step_length = (leave - enter) / 24.0;
                     var gas = vec3<f32>(0.0);
                     for (var i = 0; i < 24; i++) {
-                        let jitter = hash(vec3<f32>(pos.xy, b + f32(i) * 0.13));
-                        let p = dir * (enter + (f32(i) + jitter) * step_length) - star;
+                        let p = dir * (enter + (f32(i) + hash(vec3<f32>(pos.xy, b))) * step_length) - star;
                         let r = length(p) / radius;
                         let out = p / max(length(p), 0.001);
-                        let churn = noise(out * 5.5 + vec3<f32>(r * 4.2 - b * 2.2)) * 0.6
-                            + noise(p * 0.85 - out * b * 5.2) * 0.4;
-                        let hollow = smoothstep(0.0, 2.4, b);
-                        let shell = max(1.0 - abs(r - 0.74 * hollow) * (2.2 + hollow * 1.7), 0.0);
-                        let density = shell * pow(smoothstep(0.36, 0.84, churn), 2.4) * 2.7;
-                        let heat = clamp(r * 0.72 + b * 0.12 - (churn - 0.5) * 0.85, 0.0, 1.0);
-                        let tint = prism_palette(0.05 + heat * 0.65);
+                        let churn = noise(out * 5.0 + vec3<f32>(r * 4.0 - b * 2.0)) * 0.6
+                            + noise(p * 0.8 - out * b * 5.0) * 0.4;
+                        // A bright core early, then a hollowing shell.
+                        let hollow = smoothstep(0.0, 2.5, b);
+                        let shell = max(1.0 - abs(r - 0.72 * hollow) * (2.0 + hollow * 1.5), 0.0);
+                        // Hard-edged filaments with dark gaps between.
+                        let density = shell * pow(smoothstep(0.32, 0.8, churn), 2.0) * 2.4;
+                        let heat = clamp(r * 0.7 + b * 0.13 - (churn - 0.5) * 0.8, 0.0, 1.0);
+                        var tint = mix(vec3<f32>(1.0, 0.98, 0.78), vec3<f32>(1.0, 0.38, 0.035), smoothstep(0.03, 0.34, heat));
+                        tint = mix(tint, vec3<f32>(0.9, 0.045, 0.025), smoothstep(0.34, 0.65, heat));
+                        tint = mix(tint, vec3<f32>(0.025, 0.42, 0.95), smoothstep(0.65, 1.0, heat));
                         gas += tint * density * step_length;
                     }
-                    let glow_gas = 1.0 - exp(-gas * 0.25);
-                    dim = max(dim, clamp(glow_gas.r * 0.72, 0.0, 0.72) * fading);
-                    light += glow_gas * 1.45 * exp(-b * 0.11) * fading;
+                    let glow_gas = 1.0 - exp(-gas * 0.22);
+                    dim = max(dim, clamp(glow_gas.r * 0.7, 0.0, 0.7) * fading);
+                    light += glow_gas * 1.35 * exp(-b * 0.12) * fading;
                 }
             }
+            // The core left behind.
             if (seen) {
-                light += vec3<f32>(0.45, 0.95, 1.0) * exp(-b * 0.65) * fading * 0.8 / (miss * miss * 0.6 + 0.32);
+                light += vec3<f32>(0.8, 0.9, 1.0) * exp(-b * 0.7) * fading * 0.7 / (miss * miss * 0.6 + 0.35);
             }
-            let front = b * 31.0;
+            // A shockwave racing out through the air.
+            let front = b * 30.0;
             if (along > 0.0) {
-                let shock = exp(-abs(miss - front) * 0.95) * exp(-b * 1.45) * 1.4;
-                light += vec3<f32>(0.35, 0.9, 1.0) * shock;
+                light += vec3<f32>(1.0, 0.28, 0.08) * exp(-abs(miss - front) * 0.9) * exp(-b * 1.5) * 1.55;
             }
+            // Rays from the flash.
             if (along > 0.0) {
                 let to_star = normalize(star);
-                let s_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(to_star.y) > 0.99);
-                let side = normalize(cross(to_star, s_ref));
+                let side = normalize(cross(to_star, vec3<f32>(0.0, 1.0, 0.0)));
                 let q = vec2<f32>(dot(dir, side), dot(dir, cross(side, to_star)));
-                let ang = atan2(q.y, q.x);
-                let spikes = pow(abs(cos(ang * 4.0 + b * 0.4)), 14.0) + pow(noise(vec3<f32>(q / max(length(q), 0.0001) * 9.0, b * 1.5)), 5.0);
-                light += vec3<f32>(1.0, 0.82, 0.45) * spikes * exp(-length(q) * 2.8) * exp(-b * 1.35) * 2.6;
+                let around = q / max(length(q), 0.0001);
+                let rays = pow(noise(vec3<f32>(around * 9.0, b * 1.5)), 5.0);
+                light += mix(vec3<f32>(1.0, 0.32, 0.06), vec3<f32>(0.12, 0.78, 1.0), rays)
+                    * rays * exp(-length(q) * 3.0) * exp(-b * 1.4) * 4.5;
             }
+            // Embers thrown out, falling.
             for (var i = 0; i < 56; i++) {
                 let n = f32(i);
                 let v = normalize(vec3<f32>(hash(vec3<f32>(n, 5.0, 0.0)) - 0.5, hash(vec3<f32>(n, 6.0, 0.0)) - 0.2, hash(vec3<f32>(n, 7.0, 0.0)) - 0.5));
                 let speed = 8.0 + 16.0 * hash(vec3<f32>(n, 8.0, 0.0));
+                // Drag slows them.
                 let travelled = speed * (1.0 - exp(-b * 1.3)) / 1.3;
                 let fall = vec3<f32>(0.0, 2.2 * b * b, 0.0);
                 let a = star + v * travelled - fall;
                 let before = star + v * max(travelled - speed * exp(-b * 1.3) * 0.12, 0.0) - fall;
                 if (length(a) < surface && a.y > ground.y - 2.0) {
                     let d = pass_distance(dir, before, a);
-                    light += mix(vec3<f32>(1.0, 0.72, 0.28), prism_palette(n * 0.022), 0.45) * exp(-d * 11.5) * exp(-b * 0.48) * fading;
+                    light += mix(vec3<f32>(1.0, 0.28, 0.045), vec3<f32>(0.12, 0.72, 1.0), hash(vec3<f32>(n, 9.0, 0.0)))
+                        * exp(-d * 11.0) * exp(-b * 0.5) * fading;
                 }
             }
+            // The land: a ring of fire, then glowing cracks that cool.
             if (raw > 0.0) {
                 let p = dir * surface;
                 let r = distance(p, ground);
-                let wave = b * 24.5;
-                let ring = exp(-abs(r - wave) * 0.75) * exp(-b * 0.95);
-                let angle = atan2(p.z - ground.z, p.x - ground.x);
-                let spokes = pow(abs(cos(angle * 6.0)), 8.0) * smoothstep(2.0, 8.0, r);
-                let vein = 1.0 - abs(noise((p - ground) * 0.95) * 2.0 - 1.0);
-                let cracks = (pow(vein, 7.0) + spokes * 0.45) * (1.0 - smoothstep(6.0, 16.0, r)) * step(r, wave) * exp(-b * 0.32);
-                light += vec3<f32>(1.0, 0.55, 0.2) * ring * 2.1 + vec3<f32>(1.0, 0.28, 0.12) * cracks * 2.3 * fading;
+                let wave = b * 24.0;
+                let ring = exp(-abs(r - wave) * 0.7) * exp(-b * 1.0);
+                let vein = 1.0 - abs(noise((p - ground) * 0.9) * 2.0 - 1.0);
+                let cracks = pow(vein, 7.0) * (1.0 - smoothstep(6.0, 15.0, r)) * step(r, wave) * exp(-b * 0.35);
+                light += vec3<f32>(1.0, 0.28, 0.035) * ring * 2.2
+                    + vec3<f32>(1.0, 0.72, 0.18) * cracks * 2.8 * fading;
             }
-            light += vec3<f32>(1.0, 0.96, 0.9) * exp(-b * 6.0) * 1.15;
+            light += vec3<f32>(1.0, 0.95, 0.9) * exp(-b * 6.0) * 1.1;
         }
     }
     return vec4<f32>(light, clamp(dim, 0.0, 1.0));
