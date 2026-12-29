@@ -1,105 +1,281 @@
-// Starwyrm: the dragon's flight is worked out here; `SHADER` draws it.
+// Starwyrm: the dragon's flight and its supernova are worked out here;
+// `SHADER` draws them.
 use super::{Game, Screen};
 use horizon_client::gfx::effect::SceneEffect;
+use horizon_client::text::Text;
 use horizon_os::time::Instant;
 use std::sync::Mutex;
 use winit::keyboard::KeyCode;
 
 /// Spine segments; the shader has the same.
 const SPINE: usize = 40;
-const LEAVE: f32 = 3.0;
+/// Seconds to fly out of the first portal, and from the call to leaving.
+const ARRIVE: f64 = 5.5;
+const DEPART: f64 = 7.5;
+/// The supernova gathers for this long, then lasts until `NOVA_END`.
+const BLAST: f32 = 1.8;
+const NOVA_END: f32 = 9.0;
+
+struct Portal {
+    centre: glam::DVec3,
+    /// Towards the side the dragon can be seen on.
+    normal: glam::DVec3,
+}
+
+struct Leave {
+    at: f64,
+    from: glam::DVec3,
+    speed: glam::DVec3,
+    portal: Portal,
+}
+
+struct Nova {
+    when: Instant,
+    target: glam::DVec3,
+    exploded: bool,
+}
 
 struct Wyrm {
     born: Instant,
-    centre: [f64; 3],
-    nova: Option<(Instant, [f64; 3])>,
-    leaving: Option<Instant>,
+    centre: glam::DVec3,
+    arrival: Portal,
+    leave: Option<Leave>,
+    nova: Option<Nova>,
 }
 static WYRM: Mutex<Option<Wyrm>> = Mutex::new(None);
+/// Blasts for the built-in server to carry out.
+static BLASTS: Mutex<Vec<[f64; 3]>> = Mutex::new(Vec::new());
+
+fn smooth(from: f64, to: f64, x: f64) -> f64 {
+    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn bezier(p: [glam::DVec3; 4], t: f64) -> glam::DVec3 {
+    let u = 1.0 - t;
+    p[0] * (u * u * u) + p[1] * (3.0 * u * u * t) + p[2] * (3.0 * u * t * t) + p[3] * (t * t * t)
+}
+
+/// The wide weaving circle it flies once arrived, from the centre.
+fn orbit(t: f64) -> glam::DVec3 {
+    let a = t * 0.55;
+    let radius = 16.0 + 3.0 * (t * 0.31).sin();
+    glam::DVec3::new(
+        a.cos() * radius,
+        11.0 + 4.0 * (t * 0.73).sin(),
+        a.sin() * radius + 5.0 * (t * 0.47).sin(),
+    )
+}
+
+impl Wyrm {
+    /// Where the head is `t` seconds after the call.
+    fn head(&self, t: f64) -> glam::DVec3 {
+        if let Some(leave) = &self.leave
+            && t > leave.at
+        {
+            let since = t - leave.at;
+            let out = -leave.portal.normal;
+            let end = leave.portal.centre;
+            let way = [
+                leave.from,
+                leave.from + leave.speed * 1.2,
+                end - out * 9.0,
+                end,
+            ];
+            return if since < 3.5 {
+                bezier(way, since / 3.5)
+            } else {
+                end + out * (since - 3.5) * 14.0
+            };
+        }
+        if t >= ARRIVE {
+            return self.centre + orbit(t);
+        }
+        // Out of the portal, curving into the circle.
+        let (c, n) = (self.arrival.centre, self.arrival.normal);
+        let start = c - n * 34.0;
+        if t < 0.0 {
+            return start + n * t * 20.0;
+        }
+        let end = self.centre + orbit(ARRIVE);
+        let turn = (orbit(ARRIVE + 0.1) - orbit(ARRIVE)) * 10.0;
+        bezier(
+            [start, c + n * 3.0, end - turn * (ARRIVE / 3.0), end],
+            t / ARRIVE,
+        )
+    }
+}
 
 pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
-    if game.screen != Screen::Playing {
+    if game.screen != Screen::Playing || !matches!(key, KeyCode::KeyB | KeyCode::KeyU) {
         return;
     }
     let Some(p) = game.player.as_ref().map(|p| p.position) else {
         return;
     };
+    let Some(aim) = game.player_camera_entity() else {
+        return;
+    };
+    let (yaw, pitch) = (
+        f64::from(aim.y_rot).to_radians(),
+        f64::from(aim.x_rot).to_radians(),
+    );
+    let flat = glam::DVec3::new(-yaw.sin(), 0.0, yaw.cos());
+    let look = flat * pitch.cos() - glam::DVec3::Y * pitch.sin();
+    let feet = glam::DVec3::new(p.x, p.y, p.z);
     let mut wyrm = WYRM.lock().unwrap_or_else(|e| e.into_inner());
-    // Says the key arrived, whatever the graphics card then does.
-    if key == KeyCode::KeyB {
-        let state = if wyrm.is_some() { "leaving" } else { "summoned" };
-        game.send_overlay_message(horizon_client::text::Text::literal(format!(
-            "Starwyrm {state}"
-        )));
-    }
-    match (key, wyrm.as_mut()) {
+    let message = match (key, wyrm.as_mut()) {
         (KeyCode::KeyB, None) => {
+            // A portal ahead and above, facing the player.
             *wyrm = Some(Wyrm {
                 born: Instant::now(),
-                centre: [p.x, p.y, p.z],
+                centre: feet,
+                arrival: Portal {
+                    centre: feet + flat * 24.0 + glam::DVec3::Y * 13.0,
+                    normal: -flat,
+                },
+                leave: None,
                 nova: None,
-                leaving: None,
             });
+            "A rift opens..."
         }
-        (KeyCode::KeyB, Some(w)) => w.leaving = w.leaving.or(Some(Instant::now())),
-        (KeyCode::KeyU, Some(w)) => w.nova = Some((Instant::now(), [p.x, p.y, p.z])),
-        _ => {}
-    }
+        (KeyCode::KeyB, Some(w)) => {
+            let at = w.born.elapsed().as_secs_f64();
+            if w.leave.is_some() || at < DEPART {
+                return;
+            }
+            let from = w.head(at);
+            let speed = (from - w.head(at - 0.1)) * 10.0;
+            let out = glam::DVec3::new(speed.x, 0.0, speed.z).normalize_or(flat);
+            let mut end = from + out * 28.0;
+            end.y = end.y.max(p.y + 9.0);
+            w.leave = Some(Leave {
+                at,
+                from,
+                speed,
+                portal: Portal {
+                    centre: end,
+                    normal: -out,
+                },
+            });
+            "Starwyrm returns to the void"
+        }
+        (KeyCode::KeyU, Some(w)) => {
+            if w.nova.is_some() || w.leave.is_some() {
+                return;
+            }
+            // The block looked at, or a point far along the gaze.
+            let eye = feet + glam::DVec3::Y * 1.62;
+            let far = eye + look * 96.0;
+            let v = |a: glam::DVec3| horizon_core::geometry::Vec3::new(a.x, a.y, a.z);
+            let hit = game.mob_world_base(&[]).clip_block(v(eye), v(far));
+            let mut target = hit.map_or(far, |h| glam::DVec3::new(h.x, h.y, h.z));
+            // Never on top of the caster.
+            if target.distance(feet) < 12.0 {
+                target = feet + flat * 14.0;
+            }
+            w.nova = Some(Nova {
+                when: Instant::now(),
+                target,
+                exploded: false,
+            });
+            if game.integrated.is_some() {
+                "Supernova!"
+            } else {
+                "Supernova! (only visual on a server)"
+            }
+        }
+        _ => return,
+    };
+    game.send_overlay_message(Text::literal(message));
 }
 
-/// Where the head is `t` seconds into its flight, from the centre: it bursts
-/// up out of the rift, then weaves wide circles.
-fn path(t: f64) -> [f64; 3] {
-    let rise = (t / 4.0).clamp(0.0, 1.0);
-    let ease = rise * rise * (3.0 - 2.0 * rise);
-    let a = t * 0.55;
-    let radius = 4.0 + 12.0 * ease + 3.0 * (t * 0.31).sin();
-    [
-        a.cos() * radius,
-        -4.0 + 15.0 * ease + 4.0 * (t * 0.73).sin(),
-        a.sin() * radius + 5.0 * (t * 0.47).sin(),
-    ]
+/// The built-in server's side: real explosions where the supernova went off.
+pub(super) fn server_tick(game: &mut Game<'_>) {
+    let blasts = std::mem::take(&mut *BLASTS.lock().unwrap_or_else(|e| e.into_inner()));
+    for [x, y, z] in blasts {
+        let around = [(0.0, 0.0, 7.0), (6.0, 0.0, 4.5), (-6.0, 0.0, 4.5), (0.0, 6.0, 4.5), (0.0, -6.0, 4.5)];
+        for (dx, dz, power) in around {
+            let source = super::explosion::ExplosionSource::default();
+            if let Err(error) = game.explode([x + dx, y + 0.5, z + dz], power, source) {
+                log::warn!("Starwyrm: the blast failed: {error}");
+            }
+        }
+    }
 }
 
 pub(super) fn frame(game: &mut Game<'_>) {
+    let singleplayer = game.integrated.is_some();
     let mut guard = WYRM.lock().unwrap_or_else(|e| e.into_inner());
-    let gone = guard
-        .as_ref()
-        .is_some_and(|w| w.leaving.is_some_and(|l| l.elapsed().as_secs_f32() > LEAVE));
+    let gone = guard.as_ref().is_some_and(|w| {
+        w.leave
+            .as_ref()
+            .is_some_and(|l| w.born.elapsed().as_secs_f64() - l.at > DEPART)
+    });
     if gone || game.player.is_none() {
         *guard = None;
     }
     let player = game.player.as_ref().map(|p| p.position);
     let effect = guard.as_mut().zip(player).map(|(w, p)| {
-        // The flight drifts after the player.
-        for (c, to) in w.centre.iter_mut().zip([p.x, p.y, p.z]) {
-            *c += (to - *c) * 0.01;
-        }
         let age = w.born.elapsed().as_secs_f64();
-        let at = |t: f64| {
-            let o = path(t.max(0.0));
-            glam::DVec3::new(w.centre[0] + o[0], w.centre[1] + o[1], w.centre[2] + o[2])
-        };
+        // Once it has arrived, the circle drifts after the player.
+        if age > ARRIVE && w.leave.is_none() {
+            let feet = glam::DVec3::new(p.x, p.y, p.z);
+            w.centre += (feet - w.centre) * 0.01;
+        }
         let mut points: Vec<(glam::DVec3, f32)> = (0..SPINE)
             .map(|i| {
                 let u = i as f32 / (SPINE - 1) as f32;
                 // Neck, a heavy chest, then a long thinning tail.
                 let chest = (-((u - 0.22) * 7.0).powi(2)).exp();
                 let radius = 0.85 * (1.0 - u) + 0.14 + 1.35 * chest;
-                (at(age - i as f64 * 0.075), radius)
+                (w.head(age - i as f64 * 0.075), radius)
             })
             .collect();
-        points.push((at(age + 0.12), 0.0));
-        points.push((glam::DVec3::from(w.centre) + glam::DVec3::Y * -1.0, 0.0));
-        let nova = w.nova.map_or(-1.0, |(when, _)| when.elapsed().as_secs_f32());
-        points.push((w.nova.map_or(glam::DVec3::ZERO, |n| n.1.into()), 0.0));
-        let fade = w
-            .leaving
-            .map_or(1.0, |l| 1.0 - l.elapsed().as_secs_f32() / LEAVE);
+        let (portal, open, clip, night) = match &w.leave {
+            Some(l) => {
+                let since = age - l.at;
+                (
+                    &l.portal,
+                    smooth(0.0, 1.0, since) * (1.0 - smooth(6.4, 7.4, since)),
+                    true,
+                    1.0 - smooth(5.5, DEPART, since),
+                )
+            }
+            None => (
+                &w.arrival,
+                smooth(0.0, 1.2, age) * (1.0 - smooth(6.3, DEPART, age)),
+                age < DEPART,
+                smooth(0.0, 2.0, age),
+            ),
+        };
+        let nova = w.nova.as_ref().map_or(-1.0, |n| n.when.elapsed().as_secs_f32());
+        let target = w.nova.as_ref().map_or(glam::DVec3::ZERO, |n| n.target);
+        if let Some(n) = &mut w.nova
+            && !n.exploded
+            && nova >= BLAST
+        {
+            n.exploded = true;
+            if singleplayer {
+                BLASTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(n.target.to_array());
+            }
+        }
+        if nova > NOVA_END {
+            w.nova = None;
+        }
+        points.push((w.head(age + 0.12), 0.0));
+        points.push((portal.centre, 0.0));
+        points.push((target, 0.0));
+        points.push((portal.centre + portal.normal, 0.0));
         let mut data = [0.0; 16];
         data[0] = age as f32;
-        data[1] = fade.clamp(0.0, 1.0);
-        data[2] = if nova < 4.0 { nova } else { -1.0 };
+        data[1] = night as f32;
+        data[2] = if nova <= NOVA_END { nova } else { -1.0 };
+        data[3] = open as f32;
+        data[4] = if clip { 1.0 } else { 0.0 };
         SceneEffect {
             shader: SHADER,
             data,
@@ -121,6 +297,14 @@ struct Effect {
 @group(0) @binding(0) var<uniform> fx: Effect;
 @group(0) @binding(1) var depth: texture_depth_2d;
 const SPINE: i32 = 40;
+const BLAST: f32 = 1.8;
+// The portal's plane: what is behind it is still on the other side.
+var<private> clip_on: bool = false;
+var<private> clip_at: vec3<f32>;
+var<private> clip_n: vec3<f32>;
+fn hidden(p: vec3<f32>) -> bool {
+    return clip_on && dot(p - clip_at, clip_n) < 0.0;
+}
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -212,7 +396,7 @@ fn near_sphere(d: vec3<f32>, c: vec3<f32>, r: f32) -> bool {
 }
 fn solid(hit: ptr<function, Hit>, d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) {
     let t = hit_capsule(d, a, b, r);
-    if (t > 0.0 && t < (*hit).t) {
+    if (t > 0.0 && t < (*hit).t && !hidden(d * t)) {
         let p = d * t;
         let ab = b - a;
         let k = clamp(dot(p - a, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
@@ -221,7 +405,7 @@ fn solid(hit: ptr<function, Hit>, d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f
 }
 fn membrane(hit: ptr<function, Hit>, d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) {
     let t = hit_triangle(d, a, b, c);
-    if (t > 0.0 && t < (*hit).t) {
+    if (t > 0.0 && t < (*hit).t && !hidden(d * t)) {
         let n = normalize(cross(b - a, c - a));
         *hit = Hit(t, n * -sign(dot(n, d)), 1.0);
     }
@@ -240,7 +424,7 @@ fn dragon(d: vec3<f32>, f: Frame, surface: f32, glow: ptr<function, f32>) -> Hit
             let b = fx.points[i + 1];
             solid(&hit, d, a.xyz, b.xyz, (a.w + b.w) * 0.5);
             let off = max(pass_distance(d, a.xyz, b.xyz) - a.w, 0.0);
-            *glow += exp(-off * 2.4) * 0.07;
+            if (!hidden(a.xyz)) { *glow += exp(-off * 2.4) * 0.07; }
         }
     }
     let h = f.head;
@@ -283,15 +467,19 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dir = normalize(unproject(uv, 0.5));
     let surface = select(10000.0, length(unproject(uv, max(raw, 0.000001))), raw > 0.0);
     let age = fx.data[0].x;
-    let fade = fx.data[0].y;
+    let night = fx.data[0].y;
     let nova = fx.data[0].z;
+    let open = fx.data[0].w;
+    clip_on = fx.data[1].x > 0.5;
+    clip_at = fx.points[SPINE + 1].xyz;
+    clip_n = normalize(fx.points[SPINE + 3].xyz - clip_at);
     var light = vec3<f32>(0.0);
     // Night falls while it is here.
-    var dim = 0.45 * smoothstep(0.0, 2.0, age) * fade;
+    var dim = 0.45 * night;
 
     // The sky: stars and slow curtains of aurora.
     if (raw <= 0.0) {
-        dim = 0.8 * smoothstep(0.0, 2.0, age) * fade;
+        dim = 0.8 * night;
         let cell = floor(dir * 140.0);
         let star = step(0.994, hash(cell)) * (0.6 + 0.4 * sin(age * 3.0 + hash(cell) * 40.0));
         light += vec3<f32>(star);
@@ -303,26 +491,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             let hue = mix(vec3<f32>(0.1, 1.0, 0.65), vec3<f32>(0.55, 0.2, 1.0), smoothstep(0.55, 0.95, curtain + dir.y * 0.3));
             light += hue * ribbon * 0.45 * smoothstep(0.02, 0.3, dir.y);
         }
-        light *= smoothstep(0.0, 2.0, age) * fade;
-    }
-
-    // The rift it comes out of.
-    let rift_age = age;
-    if (rift_age < 6.0) {
-        let c = fx.points[SPINE + 1].xyz;
-        if (abs(dir.y) > 0.001) {
-            let t = c.y / dir.y;
-            if (t > 0.0 && t < surface + 0.3) {
-                let q = (dir * t - c).xz;
-                let r = length(q);
-                let open = smoothstep(0.0, 1.2, rift_age) * (1.0 - smoothstep(4.0, 6.0, rift_age));
-                let swirl = noise(vec3<f32>(atan2(q.y, q.x) * 3.0 + r * 1.5 - age * 4.0, r * 2.0 - age * 3.0, 0.0));
-                let ring = exp(-abs(r - 7.0 * open) * 2.2);
-                let inside = (1.0 - smoothstep(5.0 * open, 7.0 * open + 0.01, r)) * swirl;
-                light += nebula(swirl * 0.4 + r * 0.05) * (ring * 1.6 + inside * 0.9) * open * fade;
-                dim = max(dim, inside * open);
-            }
-        }
+        light *= night;
     }
 
     // The dragon.
@@ -346,11 +515,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 let eye = f.head + f.forward * 1.1 + f.side * s * 0.95 + f.up * 0.45;
                 colour += vec3<f32>(1.0, 0.85, 0.3) * exp(-length(p - eye) * 3.5) * 4.0;
             }
-            let cover = select(1.0, 0.85, hit.wing > 0.5) * fade;
+            let cover = select(1.0, 0.85, hit.wing > 0.5);
             light = mix(light, colour, cover);
             dim = mix(dim, 1.0, cover);
         }
-        light += nebula(0.5 + 0.1 * sin(age)) * min(glow, 1.0) * 0.8 * fade;
+        light += nebula(0.5 + 0.1 * sin(age)) * min(glow, 1.0) * 0.8;
     }
 
     // Stardust shed along the tail.
@@ -359,31 +528,157 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let drift = vec3<f32>(sin(age * 1.7 + k), sin(age * 1.1 + k * 2.0) - 0.8, cos(age * 1.4 + k * 3.0));
         let c = fx.points[i].xyz + drift * (0.3 + k * 0.05);
         let t = dot(c, dir);
-        if (t > 0.0 && t < surface) {
+        if (t > 0.0 && t < surface && !hidden(c)) {
             let d = length(dir * t - c);
-            light += nebula(k * 0.05) * (0.012 / (d * d + 0.012)) * fade;
+            light += nebula(k * 0.05) * (0.012 / (d * d + 0.012));
         }
     }
 
-    // Supernova: a pillar, then a shockwave over the land.
+    // The portal: a torn disc onto deep space.
+    if (open > 0.001) {
+        let facing = dot(dir, clip_n);
+        if (abs(facing) > 0.001) {
+            let t = dot(clip_at, clip_n) / facing;
+            if (t > 0.0 && t < surface) {
+                let rel = dir * t - clip_at;
+                let side = normalize(cross(clip_n, vec3<f32>(0.0, 1.0, 0.0)));
+                let q = vec2<f32>(dot(rel, side), dot(rel, cross(side, clip_n)));
+                let r = length(q);
+                let angle = atan2(q.y, q.x);
+                // Cut from a circle of noise, so it joins up all the way round.
+                let around = vec2<f32>(cos(angle), sin(angle));
+                let ragged = noise(vec3<f32>(around * 4.0, age * 2.5)) * 1.6
+                    + noise(vec3<f32>(around * 11.0, age * 5.0)) * 0.6;
+                let edge = (9.0 + ragged - 1.0) * open;
+                let turn = angle + r * 0.55 - age * 2.2;
+                let arms = noise(vec3<f32>(vec2<f32>(cos(turn), sin(turn)) * 3.0, r * 0.45 - age * 1.5));
+                let inside = 1.0 - smoothstep(edge - 0.5, edge, r);
+                // Only in front of the body where the body is still behind it.
+                let covered = dim > 0.999;
+                if (!covered) {
+                    let deep = step(0.985, hash(floor(vec3<f32>(q * 3.0 + vec2<f32>(age * 2.0, 0.0), 1.0))));
+                    let swirl = nebula(arms * 0.5 + 0.55) * pow(arms, 3.0) * 1.7 * smoothstep(0.0, 4.0, r);
+                    light = mix(light, swirl + vec3<f32>(deep) * 0.8, inside);
+                    dim = mix(dim, 1.0, inside);
+                }
+                let rim = exp(-abs(r - edge) * 1.9) + exp(-abs(r - edge) * 0.45) * 0.35;
+                light += mix(vec3<f32>(0.45, 0.25, 1.0), vec3<f32>(0.5, 1.0, 1.0), arms) * rim * 1.5 * open;
+            }
+        }
+    }
+
+    // Supernova.
     if (nova >= 0.0) {
-        let c = fx.points[SPINE + 2].xyz;
-        let flat = dir.xz;
-        let t = max(dot(c.xz, flat) / max(dot(flat, flat), 0.001), 0.0);
-        let beside = length((dir * t).xz - c.xz);
-        if (t < surface) {
-            let beam = exp(-beside * (1.2 + nova * 1.5)) * exp(-nova * 1.4);
-            light += mix(nebula(0.55), vec3<f32>(1.0), beam) * beam * 3.0;
+        let ground = fx.points[SPINE + 2].xyz;
+        let star = ground + vec3<f32>(0.0, 5.0, 0.0);
+        let along = dot(star, dir);
+        let miss = length(dir * max(along, 0.0) - star);
+        let seen = along > 0.0 && along < surface + 6.0;
+        if (nova < BLAST) {
+            // Gathering: the dragon feeds a new star and light falls into it.
+            let k = nova / BLAST;
+            dim = max(dim, 0.55 * k);
+            let feed = pass_distance(dir, fx.points[0].xyz, star);
+            light += nebula(0.5) * exp(-feed * 4.0) * (0.6 + 0.4 * sin(nova * 40.0)) * k;
+            if (seen) {
+                light += vec3<f32>(1.0, 0.92, 0.8) * (0.05 + k * k * 0.5) / (miss * miss / (0.3 + k) + 0.08);
+            }
+            for (var i = 0; i < 48; i++) {
+                let n = f32(i);
+                let v = normalize(vec3<f32>(hash(vec3<f32>(n, 1.0, 0.0)), hash(vec3<f32>(n, 2.0, 0.0)), hash(vec3<f32>(n, 3.0, 0.0))) - 0.5);
+                let far = (1.0 - fract(k * 1.6 + hash(vec3<f32>(n, 4.0, 0.0)))) * 13.0;
+                let a = star + v * far;
+                if (length(a) < surface) {
+                    let d = pass_distance(dir, a, a + v * 1.6);
+                    light += nebula(n * 0.021) * exp(-d * 9.0) * k;
+                }
+            }
+            if (raw > 0.0) {
+                let p = dir * surface;
+                let r = distance(p.xz, ground.xz);
+                let angle = atan2(p.z - ground.z, p.x - ground.x);
+                let ring = exp(-abs(r - 13.0 * (1.0 - k) - 1.0) * 2.5) + exp(-abs(r - 7.0) * 3.0) * step(0.5, fract(angle * 3.82 + nova * 2.0));
+                light += nebula(0.12) * ring * k * 1.4 * step(abs(p.y - ground.y), 4.0);
+            }
+        } else {
+            let b = nova - BLAST;
+            let fading = 1.0 - smoothstep(4.5, 7.0, b);
+            // The fireball: turbulent gas, marched only inside its sphere.
+            let radius = 17.0 * (1.0 - exp(-b * 1.7)) + b * 1.6;
+            let h = along * along - dot(star, star) + radius * radius;
+            if (h > 0.0) {
+                let enter = max(along - sqrt(h), 0.0);
+                let leave = min(along + sqrt(h), surface);
+                if (leave > enter) {
+                    let step_length = (leave - enter) / 24.0;
+                    var gas = vec3<f32>(0.0);
+                    for (var i = 0; i < 24; i++) {
+                        let p = dir * (enter + (f32(i) + hash(vec3<f32>(pos.xy, b))) * step_length) - star;
+                        let r = length(p) / radius;
+                        let out = p / max(length(p), 0.001);
+                        let churn = noise(out * 5.0 + vec3<f32>(r * 4.0 - b * 2.0)) * 0.6
+                            + noise(p * 0.8 - out * b * 5.0) * 0.4;
+                        // A bright core early, then a hollowing shell.
+                        let hollow = smoothstep(0.0, 2.5, b);
+                        let shell = max(1.0 - abs(r - 0.72 * hollow) * (2.0 + hollow * 1.5), 0.0);
+                        // Hard-edged filaments with dark gaps between.
+                        let density = shell * pow(smoothstep(0.32, 0.8, churn), 2.0) * 2.4;
+                        let heat = clamp(r * 0.7 + b * 0.13 - (churn - 0.5) * 0.8, 0.0, 1.0);
+                        var tint = mix(vec3<f32>(1.0, 0.97, 0.85), vec3<f32>(1.0, 0.55, 0.08), smoothstep(0.05, 0.4, heat));
+                        tint = mix(tint, vec3<f32>(0.95, 0.1, 0.45), smoothstep(0.4, 0.68, heat));
+                        tint = mix(tint, vec3<f32>(0.25, 0.15, 0.9), smoothstep(0.68, 1.0, heat));
+                        gas += tint * density * step_length;
+                    }
+                    let glow_gas = 1.0 - exp(-gas * 0.22);
+                    dim = max(dim, clamp(glow_gas.r * 0.7, 0.0, 0.7) * fading);
+                    light += glow_gas * 1.35 * exp(-b * 0.12) * fading;
+                }
+            }
+            // The core left behind.
+            if (seen) {
+                light += vec3<f32>(0.8, 0.9, 1.0) * exp(-b * 0.7) * fading * 0.7 / (miss * miss * 0.6 + 0.35);
+            }
+            // A shockwave racing out through the air.
+            let front = b * 30.0;
+            if (along > 0.0) {
+                light += vec3<f32>(0.7, 0.85, 1.0) * exp(-abs(miss - front) * 0.9) * exp(-b * 1.5) * 1.3;
+            }
+            // Rays from the flash.
+            if (along > 0.0) {
+                let to_star = normalize(star);
+                let side = normalize(cross(to_star, vec3<f32>(0.0, 1.0, 0.0)));
+                let q = vec2<f32>(dot(dir, side), dot(dir, cross(side, to_star)));
+                let around = q / max(length(q), 0.0001);
+                let rays = pow(noise(vec3<f32>(around * 9.0, b * 1.5)), 5.0);
+                light += vec3<f32>(1.0, 0.8, 0.55) * rays * exp(-length(q) * 3.0) * exp(-b * 1.4) * 4.0;
+            }
+            // Embers thrown out, falling.
+            for (var i = 0; i < 56; i++) {
+                let n = f32(i);
+                let v = normalize(vec3<f32>(hash(vec3<f32>(n, 5.0, 0.0)) - 0.5, hash(vec3<f32>(n, 6.0, 0.0)) - 0.2, hash(vec3<f32>(n, 7.0, 0.0)) - 0.5));
+                let speed = 8.0 + 16.0 * hash(vec3<f32>(n, 8.0, 0.0));
+                // Drag slows them.
+                let travelled = speed * (1.0 - exp(-b * 1.3)) / 1.3;
+                let fall = vec3<f32>(0.0, 2.2 * b * b, 0.0);
+                let a = star + v * travelled - fall;
+                let before = star + v * max(travelled - speed * exp(-b * 1.3) * 0.12, 0.0) - fall;
+                if (length(a) < surface && a.y > ground.y - 2.0) {
+                    let d = pass_distance(dir, before, a);
+                    light += mix(vec3<f32>(1.0, 0.75, 0.3), nebula(n * 0.018), 0.35) * exp(-d * 11.0) * exp(-b * 0.5) * fading;
+                }
+            }
+            // The land: a ring of fire, then glowing cracks that cool.
+            if (raw > 0.0) {
+                let p = dir * surface;
+                let r = distance(p, ground);
+                let wave = b * 24.0;
+                let ring = exp(-abs(r - wave) * 0.7) * exp(-b * 1.0);
+                let vein = 1.0 - abs(noise((p - ground) * 0.9) * 2.0 - 1.0);
+                let cracks = pow(vein, 7.0) * (1.0 - smoothstep(6.0, 15.0, r)) * step(r, wave) * exp(-b * 0.35);
+                light += vec3<f32>(1.0, 0.6, 0.2) * ring * 2.0 + vec3<f32>(1.0, 0.33, 0.04) * cracks * 2.4 * fading;
+            }
+            light += vec3<f32>(1.0, 0.95, 0.9) * exp(-b * 6.0) * 1.1;
         }
-        if (raw > 0.0) {
-            let p = dir * surface;
-            let r = distance(p.xz, c.xz);
-            let front = nova * 22.0;
-            let ring = exp(-abs(r - front) * 0.8) * exp(-nova * 0.7);
-            let cracks = pow(noise((p - c) * 1.3), 4.0) * step(r, front) * exp(-(front - r) * 0.12) * exp(-nova * 0.5);
-            light += nebula(r * 0.02) * ring * 1.8 + nebula(0.1) * cracks * 3.0;
-        }
-        light += vec3<f32>(1.0, 0.95, 1.0) * exp(-nova * 9.0) * 0.8;
     }
     return vec4<f32>(light, clamp(dim, 0.0, 1.0));
 }
