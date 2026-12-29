@@ -193,11 +193,35 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
 /// The built-in server's side: real explosions where the supernova went off.
 pub(super) fn server_tick(game: &mut Game<'_>) {
     let blasts = std::mem::take(&mut *BLASTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let scale = 1.75_f64;
+
     for [x, y, z] in blasts {
-        let around = [(0.0, 0.0, 7.0), (6.0, 0.0, 4.5), (-6.0, 0.0, 4.5), (0.0, 6.0, 4.5), (0.0, -6.0, 4.5)];
-        for (dx, dz, power) in around {
+        // (dx, dy, dz, power_multiplier)
+        let offsets = [
+            // Core
+            (0.0, 0.5, 0.0, 1.0),
+            (0.0, 3.5, 0.0, 0.7),
+            (0.0, -2.5, 0.0, 0.7),
+            // Inner cross
+            (6.0, 0.5, 0.0, 0.65),
+            (-6.0, 0.5, 0.0, 0.65),
+            (0.0, 0.5, 6.0, 0.65),
+            (0.0, 0.5, -6.0, 0.65),
+            // Outer ring + diagonals
+            (12.0, 0.0, 0.0, 0.5),
+            (-12.0, 0.0, 0.0, 0.5),
+            (0.0, 0.0, 12.0, 0.5),
+            (0.0, 0.0, -12.0, 0.5),
+            (9.0, 0.5, 9.0, 0.5),
+            (9.0, 0.5, -9.0, 0.5),
+            (-9.0, 0.5, 9.0, 0.5),
+            (-9.0, 0.5, -9.0, 0.5),
+        ];
+
+        for (dx, dy, dz, mult) in offsets {
+            let power = 7.0 * scale * mult;
             let source = super::explosion::ExplosionSource::default();
-            if let Err(error) = game.explode([x + dx, y + 0.5, z + dz], power, source) {
+            if let Err(error) = game.explode([x + dx * scale, y + dy, z + dz * scale], power, source) {
                 log::warn!("Starwyrm: the blast failed: {error}");
             }
         }
