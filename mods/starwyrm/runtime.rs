@@ -9,8 +9,13 @@ use winit::keyboard::KeyCode;
 
 /// Spine segments; the shader has the same.
 const SPINE: usize = 40;
-/// Seconds to fly out of the first portal, and from the call to leaving.
-const ARRIVE: f64 = 5.5;
+/// Seconds it flies straight from the portal, seconds until it is circling, and
+/// from the call to leaving.
+const STRAIGHT: f64 = 4.5;
+const ARRIVE: f64 = 7.0;
+/// The crater: how far out, how deep, how high it clears, and blocks a tick.
+const CRATER: (f64, f64, f64) = (24.0, 15.0, 14.0);
+const PER_TICK: usize = 1500;
 const DEPART: f64 = 7.5;
 /// The supernova gathers for this long, then lasts until `NOVA_END`.
 const BLAST: f32 = 1.8;
@@ -43,8 +48,16 @@ struct Wyrm {
     nova: Option<Nova>,
 }
 static WYRM: Mutex<Option<Wyrm>> = Mutex::new(None);
-/// Blasts for the built-in server to carry out.
+/// Blasts for the built-in server to carry out, and the crater it is digging.
 static BLASTS: Mutex<Vec<[f64; 3]>> = Mutex::new(Vec::new());
+static CRATERING: Mutex<Vec<Cell>> = Mutex::new(Vec::new());
+
+/// A block the blast reaches: removed, or charred on the crater's skin.
+struct Cell {
+    at: [i32; 3],
+    charred: bool,
+    distance: f64,
+}
 
 fn smooth(from: f64, to: f64, x: f64) -> f64 {
     let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
@@ -56,18 +69,20 @@ fn bezier(p: [glam::DVec3; 4], t: f64) -> glam::DVec3 {
     p[0] * (u * u * u) + p[1] * (3.0 * u * u * t) + p[2] * (3.0 * u * t * t) + p[3] * (t * t * t)
 }
 
-/// The wide weaving circle it flies once arrived, from the centre.
-fn orbit(t: f64) -> glam::DVec3 {
-    let a = t * 0.55;
-    let radius = 16.0 + 3.0 * (t * 0.31).sin();
-    glam::DVec3::new(
-        a.cos() * radius,
-        11.0 + 4.0 * (t * 0.73).sin(),
-        a.sin() * radius + 5.0 * (t * 0.47).sin(),
-    )
-}
-
 impl Wyrm {
+    /// The wide weaving circle, `s` seconds after joining it, from the centre.
+    /// It starts behind the player, as they stood at the call.
+    fn orbit(&self, s: f64) -> glam::DVec3 {
+        let n = self.arrival.normal;
+        let a = n.z.atan2(n.x) + std::f64::consts::FRAC_PI_4 + s * 0.55;
+        let radius = 16.0 + 3.0 * (s * 0.31).sin();
+        glam::DVec3::new(
+            a.cos() * radius,
+            13.0 + 4.0 * (s * 0.73).sin(),
+            a.sin() * radius + 5.0 * (s * 0.47).sin() * smooth(0.0, 4.0, s),
+        )
+    }
+
     /// Where the head is `t` seconds after the call.
     fn head(&self, t: f64) -> glam::DVec3 {
         if let Some(leave) = &self.leave
@@ -89,19 +104,22 @@ impl Wyrm {
             };
         }
         if t >= ARRIVE {
-            return self.centre + orbit(t);
+            return self.centre + self.orbit(t - ARRIVE);
         }
-        // Out of the portal, curving into the circle.
+        // Straight out of the middle of the portal and over the player.
         let (c, n) = (self.arrival.centre, self.arrival.normal);
-        let start = c - n * 34.0;
-        if t < 0.0 {
-            return start + n * t * 20.0;
+        let (start, turn_at) = (c - n * 34.0, c + n * 32.0);
+        let speed = 66.0 / STRAIGHT;
+        if t < STRAIGHT {
+            return start + n * speed * t;
         }
-        let end = self.centre + orbit(ARRIVE);
-        let turn = (orbit(ARRIVE + 0.1) - orbit(ARRIVE)) * 10.0;
+        // Then bank into the circle.
+        let end = self.centre + self.orbit(0.0);
+        let into = (self.orbit(0.1) - self.orbit(0.0)) * 10.0;
+        let third = (ARRIVE - STRAIGHT) / 3.0;
         bezier(
-            [start, c + n * 3.0, end - turn * (ARRIVE / 3.0), end],
-            t / ARRIVE,
+            [turn_at, turn_at + n * speed * third, end - into * third, end],
+            (t - STRAIGHT) / (ARRIVE - STRAIGHT),
         )
     }
 }
@@ -171,8 +189,9 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
             let hit = game.mob_world_base(&[]).clip_block(v(eye), v(far));
             let mut target = hit.map_or(far, |h| glam::DVec3::new(h.x, h.y, h.z));
             // Never on top of the caster.
-            if target.distance(feet) < 12.0 {
-                target = feet + flat * 14.0;
+            if target.distance(feet) < CRATER.0 + 6.0 {
+                target = feet + flat * (CRATER.0 + 6.0);
+                target.y = hit.map_or(feet.y, |h| h.y);
             }
             w.nova = Some(Nova {
                 when: Instant::now(),
@@ -190,40 +209,88 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
     game.send_overlay_message(Text::literal(message));
 }
 
-/// The built-in server's side: real explosions where the supernova went off.
+/// Every block the blast reaches, the farthest first.
+fn crater(centre: [f64; 3]) -> Vec<Cell> {
+    let (radius, depth, height) = CRATER;
+    let [cx, cy, cz] = centre.map(|v| v.floor() as i32);
+    let reach = radius as i32 + 2;
+    let mut cells = Vec::new();
+    for x in -reach..=reach {
+        for y in -(depth as i32) - 2..=height as i32 {
+            for z in -reach..=reach {
+                let (dx, dy, dz) = (f64::from(x), f64::from(y), f64::from(z));
+                let tall = if dy < 0.0 { depth } else { height };
+                let q = (dx / radius).powi(2) + (dy / tall).powi(2) + (dz / radius).powi(2);
+                // A ragged edge.
+                let rough = 0.09 * ((dx * 0.7).sin() + (dz * 0.9).sin() + (dy * 1.3).sin());
+                let q = q + rough;
+                let charred = q > 1.0;
+                if q <= 1.0 || (q <= 1.2 && dy <= 0.0) {
+                    cells.push(Cell {
+                        at: [cx + x, cy + y, cz + z],
+                        charred,
+                        distance: dx * dx + dy * dy + dz * dz,
+                    });
+                }
+            }
+        }
+    }
+    cells.sort_by(|a, b| b.distance.total_cmp(&a.distance));
+    cells
+}
+
+/// The built-in server's side: a real explosion where the supernova went off,
+/// then a crater spreading out from it over a second or so.
 pub(super) fn server_tick(game: &mut Game<'_>) {
     let blasts = std::mem::take(&mut *BLASTS.lock().unwrap_or_else(|e| e.into_inner()));
-    let scale = 1.75_f64;
-
     for [x, y, z] in blasts {
-        // (dx, dy, dz, power_multiplier)
-        let offsets = [
-            // Core
-            (0.0, 0.5, 0.0, 1.0),
-            (0.0, 3.5, 0.0, 0.7),
-            (0.0, -2.5, 0.0, 0.7),
-            // Inner cross
-            (6.0, 0.5, 0.0, 0.65),
-            (-6.0, 0.5, 0.0, 0.65),
-            (0.0, 0.5, 6.0, 0.65),
-            (0.0, 0.5, -6.0, 0.65),
-            // Outer ring + diagonals
-            (12.0, 0.0, 0.0, 0.5),
-            (-12.0, 0.0, 0.0, 0.5),
-            (0.0, 0.0, 12.0, 0.5),
-            (0.0, 0.0, -12.0, 0.5),
-            (9.0, 0.5, 9.0, 0.5),
-            (9.0, 0.5, -9.0, 0.5),
-            (-9.0, 0.5, 9.0, 0.5),
-            (-9.0, 0.5, -9.0, 0.5),
-        ];
-
-        for (dx, dy, dz, mult) in offsets {
-            let power = 7.0 * scale * mult;
-            let source = super::explosion::ExplosionSource::default();
-            if let Err(error) = game.explode([x + dx * scale, y + dy, z + dz * scale], power, source) {
-                log::warn!("Starwyrm: the blast failed: {error}");
-            }
+        let source = super::explosion::ExplosionSource::default();
+        if let Err(error) = game.explode([x, y + 1.0, z], 10.0, source) {
+            log::warn!("Starwyrm: the blast failed: {error}");
+        }
+        if game.ui.rules.bool("mob_griefing") {
+            *CRATERING.lock().unwrap_or_else(|e| e.into_inner()) = crater([x, y, z]);
+        }
+    }
+    let mut left = CRATERING.lock().unwrap_or_else(|e| e.into_inner());
+    if left.is_empty() {
+        return;
+    }
+    let registry = &game.pack.assets.registry;
+    let states = ["minecraft:air", "minecraft:blackstone", "minecraft:magma_block"]
+        .map(|name| registry.default_state(name));
+    let [Some(air), Some(stone), Some(magma)] = states else {
+        left.clear();
+        return;
+    };
+    let mut changed = 0;
+    while changed < PER_TICK {
+        let Some(cell) = left.pop() else {
+            break;
+        };
+        let [x, y, z] = cell.at;
+        let old = game.world.block(x, y, z);
+        if game.world.is_air(old) {
+            continue;
+        }
+        let lasting = game.pack.assets.registry.state(old).is_some_and(|s| {
+            ["bedrock", "barrier", "obsidian", "portal", "command_block", "reinforced"]
+                .iter()
+                .any(|n| s.name.contains(n))
+        });
+        if lasting {
+            continue;
+        }
+        let new = if !cell.charred {
+            air
+        } else if (x * 31 + y * 17 + z * 13).rem_euclid(7) == 0 {
+            magma
+        } else {
+            stone
+        };
+        // The skin tells its neighbours, so water and sand move; inside doesn't.
+        if game.place_state(cell.at, new, !cell.charred, true).is_ok() {
+            changed += 1;
         }
     }
 }
