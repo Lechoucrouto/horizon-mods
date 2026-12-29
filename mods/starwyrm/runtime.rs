@@ -102,16 +102,34 @@ pub(super) fn server_tick(game: &mut Game<'_>) {
     }
     let mut cells = CRATERING.lock().unwrap_or_else(|e| e.into_inner());
     if cells.is_empty() { return; }
-    let registry = &game.pack.assets.registry;
-    let [Some(air), Some(deepslate)] = [registry.default_state("minecraft:air"), registry.default_state("minecraft:deepslate")] else {
-        cells.clear(); return;
+    // Copy the block-state IDs out of the registry so no immutable borrow of
+    // `game.pack` remains while `place_state` mutably borrows `game`.
+    let (air, deepslate) = {
+        let registry = &game.pack.assets.registry;
+        let [Some(air), Some(deepslate)] = [
+            registry.default_state("minecraft:air"),
+            registry.default_state("minecraft:deepslate"),
+        ] else {
+            cells.clear();
+            return;
+        };
+        (air, deepslate)
     };
     let mut changed = 0;
     while changed < BLOCKS_PER_TICK {
         let Some(cell) = cells.pop() else { break; };
         let old = game.world.block(cell.at[0], cell.at[1], cell.at[2]);
         if game.world.is_air(old) { continue; }
-        let protected = registry.state(old).is_some_and(|s| ["bedrock", "barrier", "command_block", "reinforced"].iter().any(|n| s.name.contains(n)));
+        // Keep this registry lookup in its own scope; its borrow must end
+        // before the mutable `place_state` call below.
+        let protected = {
+            let registry = &game.pack.assets.registry;
+            registry.state(old).is_some_and(|s| {
+                ["bedrock", "barrier", "command_block", "reinforced"]
+                    .iter()
+                    .any(|n| s.name.contains(n))
+            })
+        };
         if protected { continue; }
         let remove = cell.distance >= 30.0;
         let state = if remove { air } else { deepslate };
