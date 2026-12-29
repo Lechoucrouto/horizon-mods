@@ -209,19 +209,26 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
     game.send_overlay_message(Text::literal(message));
 }
 
+const CRATER_SCALE: f64 = 1.75;
+
 /// Every block the blast reaches, the farthest first.
 fn crater(centre: [f64; 3]) -> Vec<Cell> {
-    let (radius, depth, height) = CRATER;
+    let (base_radius, base_depth, base_height) = CRATER;
+    let radius = base_radius * CRATER_SCALE;
+    let depth = base_depth * CRATER_SCALE;
+    let height = base_height * CRATER_SCALE;
+
     let [cx, cy, cz] = centre.map(|v| v.floor() as i32);
-    let reach = radius as i32 + 2;
+    let reach = radius.ceil() as i32 + 2;
     let mut cells = Vec::new();
+
     for x in -reach..=reach {
-        for y in -(depth as i32) - 2..=height as i32 {
+        for y in -(depth.ceil() as i32) - 2..=height.ceil() as i32 {
             for z in -reach..=reach {
                 let (dx, dy, dz) = (f64::from(x), f64::from(y), f64::from(z));
                 let tall = if dy < 0.0 { depth } else { height };
                 let q = (dx / radius).powi(2) + (dy / tall).powi(2) + (dz / radius).powi(2);
-                // A ragged edge.
+                // Keep the ragged edge roughly the same block scale as the crater grows.
                 let rough = 0.09 * ((dx * 0.7).sin() + (dz * 0.9).sin() + (dy * 1.3).sin());
                 let q = q + rough;
                 let charred = q > 1.0;
@@ -235,6 +242,7 @@ fn crater(centre: [f64; 3]) -> Vec<Cell> {
             }
         }
     }
+
     cells.sort_by(|a, b| b.distance.total_cmp(&a.distance));
     cells
 }
