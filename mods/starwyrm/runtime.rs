@@ -209,7 +209,7 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
     game.send_overlay_message(Text::literal(message));
 }
 
-const CRATER_SCALE: f64 = 5;
+const CRATER_SCALE: f64 = 1.75;
 
 /// Every block the blast reaches, the farthest first.
 fn crater(centre: [f64; 3]) -> Vec<Cell> {
