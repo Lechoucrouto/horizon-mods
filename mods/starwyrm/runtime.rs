@@ -2003,7 +2003,7 @@ fn worldbreaker(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
         // Lightning forks around the blast, plus hundreds of incandescent debris
         // trails. Hash-based trajectories keep the effect deterministic.
         if (along > 0.0) {
-            let lightning = pow(max(noise(vec3<f32>(dir * 43.0, impact * 2.0)), 0.0), 9.0);
+            let lightning = pow(max(noise(dir * 43.0 + vec3<f32>(impact * 2.0)), 0.0), 9.0);
             light += vec3<f32>(0.35, 0.7, 1.0) * lightning * exp(-impact * 0.45) * 5.0;
             for (var i = 0; i < 84; i++) {
                 let n = f32(i);
