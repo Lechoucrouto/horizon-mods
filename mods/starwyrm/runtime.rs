@@ -746,7 +746,7 @@ fn drop_worldbreaker(game: &mut Game<'_>) {
     }));
 }
 
-/// The Worldbreaker effect: an eclipsed sky, a descending stellar mass,
+/// The Worldbreaker effect: a branching sky wound, a titan's hand, and its impact,
 /// concentric plasma rings, branching lightning and a long-lived impact plume.
 fn worldbreaker_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
     let singleplayer = game.integrated.is_some();
@@ -1382,7 +1382,7 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
             let flame = noise(vec3<f32>(m * 8.0 - vec2<f32>(age * 3.0), 1.0));
             orb += vec3<f32>(1.0, 0.42, 0.05) * exp(-across * (5.0 - along * 2.0)) * step(0.0, along) * (0.4 + flame);
             let body = 1.0 - smoothstep(0.42, 0.45, length(m));
-            let lit = vec3<f32>(0.75, 0.72, 0.7) * (0.25 + rock) + vec3<f32>(1.0, 0.35, 0.05) * smoothstep(0.1, -0.45, along) * 1.2;
+            let lit = vec3<f32>(0.75, 0.72, 0.7) * (0.25 + rock) + vec3<f32>(1.0, 0.35, 0.05) * (1.0 - smoothstep(-0.45, 0.1, along)) * 1.2;
             orb = mix(orb, lit, body);
         } else if (i == 2) {
             orb = vec3<f32>(0.01, 0.02, 0.09) + nebula(0.6) * noise(vec3<f32>(q * 3.0, age * 0.3)) * 0.12;
@@ -1941,7 +1941,7 @@ fn skybreaker_hand(dir: vec3<f32>, impact_at: vec3<f32>, age: f32, impact_time: 
     let fall = smoothstep(0.7, impact_time, age);
     let after = max(age - impact_time, 0.0);
     let bounce = 2.2 * exp(-after * 1.45) * sin(after * 17.0);
-    let centre = impact_at + up * (mix(170.0, 6.5, fall) + bounce);
+    let centre = impact_at + up * (mix(170.0, 3.0, fall) + bounce);
     let curl = smoothstep(0.9, 3.85, age);
     let spread = 1.0 + 0.38 * (1.0 - curl);
     let portal_top = impact_at + up * 218.0;
