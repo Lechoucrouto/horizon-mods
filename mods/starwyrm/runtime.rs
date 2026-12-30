@@ -1941,7 +1941,7 @@ fn skybreaker_hand(dir: vec3<f32>, impact_at: vec3<f32>, age: f32, impact_time: 
     let fall = smoothstep(0.7, impact_time, age);
     let after = max(age - impact_time, 0.0);
     let bounce = 2.2 * exp(-after * 1.45) * sin(after * 17.0);
-    let centre = impact_at + up * (mix(170.0, 3.0, fall) + bounce);
+    let centre = impact_at + up * (mix(170.0, 1.4, fall) + bounce);
     let curl = smoothstep(0.9, 3.85, age);
     let spread = 1.0 + 0.38 * (1.0 - curl);
     let portal_top = impact_at + up * 218.0;
