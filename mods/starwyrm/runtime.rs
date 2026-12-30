@@ -391,11 +391,12 @@ struct Menu {
     opened: Instant,
     orbs: [glam::DVec3; ABILITIES.len()],
 }
-const ABILITIES: [(&str, &str); 4] = [
+const ABILITIES: [(&str, &str); 5] = [
     ("Starwyrm", "A dragon of night sky. U: supernova"),
     ("Singularity", "A black hole that eats the land"),
     ("Constellation", "Draw with stars, then set them alight"),
     ("Moonfall", "Bring down the moon. Stand well back"),
+    ("WORLDBREAKER", "Call a tectonic godfall. Cataclysmic radius"),
 ];
 
 /// Seconds a black hole feeds before it collapses, and the collapse.
@@ -456,6 +457,9 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
         hole.collapse = hole.collapse.or(Some(Instant::now()));
         return;
     }
+    if lock(&WORLDBREAKER).take().is_some() {
+        return;
+    }
     // B also backs out of aiming and drawing.
     if lock(&AIM).take().is_some() {
         return;
@@ -509,9 +513,13 @@ pub(super) fn click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
     drop(menu);
     match picked {
         0 => wyrm_key(game, KeyCode::KeyB),
-        1 | 3 => {
+        1 | 3 | 4 => {
             *lock(&AIM) = Some(picked);
-            game.send_overlay_message(Text::literal("Left-click: place it. Right-click: cancel"));
+            game.send_overlay_message(Text::literal(if picked == 4 {
+                "WORLDBREAKER: left-click to mark the impact. Right-click to cancel"
+            } else {
+                "Left-click: place it. Right-click: cancel"
+            }));
         }
         _ => {
             *lock(&SKY) = Some(Sky {
@@ -588,6 +596,19 @@ const AFTER: f64 = 12.0;
 const MOON_CRATER: (f64, f64, f64) = (48.0, 28.0, 24.0);
 const MOON_AWAY: f64 = 80.0;
 
+/// Worldbreaker: a delayed tectonic detonation with a colossal glassing crater.
+const WORLD_BREAK: f64 = 4.6;
+const WORLD_END: f64 = 13.5;
+const WORLD_CRATER: (f64, f64, f64) = (52.0, 31.0, 27.0);
+
+struct Worldbreaker {
+    born: Instant,
+    target: glam::DVec3,
+    detonated: bool,
+}
+static WORLDBREAKER: Mutex<Option<Worldbreaker>> = Mutex::new(None);
+static WORLD_IMPACTS: Mutex<Vec<[f64; 3]>> = Mutex::new(Vec::new());
+
 struct Moon {
     born: Instant,
     target: glam::DVec3,
@@ -632,6 +653,8 @@ fn placing_click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
             if left {
                 if what == 3 {
                     drop_moon(game);
+                } else if what == 4 {
+                    drop_worldbreaker(game);
                 } else if let Some(ground) = aimed_ground(game, 26.0) {
                     open_hole(game, ground);
                 }
@@ -701,6 +724,54 @@ fn drop_moon(game: &mut Game<'_>) {
     }));
 }
 
+/// Mark a distant impact point and let the sky announce the catastrophe.
+fn drop_worldbreaker(game: &mut Game<'_>) {
+    let Some(target) = aimed_ground(game, 105.0) else {
+        return;
+    };
+    *lock(&WORLDBREAKER) = Some(Worldbreaker {
+        born: Instant::now(),
+        target,
+        detonated: false,
+    });
+    game.send_overlay_message(Text::literal(if game.integrated.is_some() {
+        "WORLDBREAKER: the heavens are splitting. Brace for impact."
+    } else {
+        "WORLDBREAKER: colossal visual impact (world damage requires integrated server)"
+    }));
+}
+
+/// The Worldbreaker effect: an eclipsed sky, a descending stellar mass,
+/// concentric plasma rings, branching lightning and a long-lived impact plume.
+fn worldbreaker_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
+    let singleplayer = game.integrated.is_some();
+    let mut guard = lock(&WORLDBREAKER);
+    let expired = guard.as_ref().is_some_and(|w| {
+        w.born.elapsed().as_secs_f64() > WORLD_END
+    });
+    if expired || game.player.is_none() {
+        *guard = None;
+    }
+    let world = guard.as_mut()?;
+    let age = world.born.elapsed().as_secs_f64();
+    if age >= WORLD_BREAK && !world.detonated {
+        world.detonated = true;
+        if singleplayer {
+            lock(&WORLD_IMPACTS).push(world.target.to_array());
+        }
+    }
+
+    let mut data = [0.0; 16];
+    data[0] = age as f32;
+    data[1] = WORLD_BREAK as f32;
+    data[8] = 6.0;
+    Some(SceneEffect {
+        shader: SHADER,
+        data,
+        points: vec![(world.target, 0.0)],
+    })
+}
+
 fn moon_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
     let singleplayer = game.integrated.is_some();
     let mut guard = lock(&MOON);
@@ -732,6 +803,26 @@ fn moon_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
 }
 
 fn moon_tick(game: &mut Game<'_>) {
+    for [x, y, z] in std::mem::take(&mut *lock(&WORLD_IMPACTS)) {
+        // A central godfall and eight satellite detonations make the impact
+        // read as a continent-sized shock front rather than one ordinary blast.
+        let offsets = [
+            (0.0, 0.0, 0.0, 18.0),
+            (31.0, 0.0, 11.0, 10.0), (-31.0, 0.0, 11.0, 10.0),
+            (11.0, 0.0, 31.0, 10.0), (11.0, 0.0, -31.0, 10.0),
+            (-22.0, 0.0, 22.0, 9.0), (-22.0, 0.0, -22.0, 9.0),
+            (22.0, 0.0, 22.0, 9.0), (22.0, 0.0, -22.0, 9.0),
+        ];
+        for (dx, dy, dz, power) in offsets {
+            let source = super::explosion::ExplosionSource::default();
+            if let Err(error) = game.explode([x + dx, y + dy + 2.0, z + dz], power, source) {
+                log::warn!("Worldbreaker: impact blast failed: {error}");
+            }
+        }
+        if game.ui.rules.bool("mob_griefing") {
+            *lock(&CRATERING) = crater([x, y, z], WORLD_CRATER);
+        }
+    }
     for [x, y, z] in std::mem::take(&mut *lock(&IMPACTS)) {
         for (dx, dz, power) in [(0.0, 0.0, 16.0), (30.0, 0.0, 9.0), (-30.0, 0.0, 9.0), (0.0, 30.0, 9.0), (0.0, -30.0, 9.0)] {
             let source = super::explosion::ExplosionSource::default();
@@ -1031,13 +1122,21 @@ pub(super) fn frame(game: &mut Game<'_>, batch: &mut HudBatch) {
     if game.player.is_none() {
         *lock(&MENU) = None;
         *lock(&AIM) = None;
+        *lock(&WORLDBREAKER) = None;
     }
+    let worldbreaker = worldbreaker_effect(game);
     let wyrm = wyrm_effect(game);
     let hole = hole_effect(game);
     let aim = aim_effect(game);
     let sky = sky_effect(game);
     let moon = moon_effect(game);
-    let effect = menu_effect(game, batch).or(aim).or(moon).or(sky).or(wyrm).or(hole);
+    let effect = menu_effect(game, batch)
+        .or(aim)
+        .or(worldbreaker)
+        .or(moon)
+        .or(sky)
+        .or(wyrm)
+        .or(hole);
     if let Some(renderer) = &mut game.renderer {
         renderer.set_scene_effect(effect);
     }
@@ -1800,6 +1899,141 @@ fn hole(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     return vec4<f32>(light, clamp(dim, 0.0, 1.0));
 }
 
+// --- WORLDBREAKER: the sky is eclipsed, then the world is struck ---
+fn worldbreaker(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
+    let age = fx.data[0].x;
+    let impact_at = fx.points[0].xyz;
+    let charge = smoothstep(0.0, 3.8, age);
+    let impact = max(age - 4.6, 0.0);
+    let post = step(4.6, age);
+    let fade = 1.0 - smoothstep(10.0, 13.5, age);
+    let sky = surface > 9000.0;
+    let p = dir * min(surface, 9000.0);
+    let radial = distance(p.xz, impact_at.xz);
+    let to_impact = normalize(impact_at - vec3<f32>(0.0, 0.0, 0.0));
+    let along = dot(impact_at, dir);
+    let miss = length(dir * max(along, 0.0) - impact_at);
+
+    var light = vec3<f32>(0.0);
+    var dim = 0.0;
+
+    // A vast black corona grows across the sky, with a molten-gold perimeter.
+    if (sky) {
+        let eclipse = smoothstep(-0.15, 0.35, charge) * (1.0 - post * 0.85);
+        let horizon = pow(max(1.0 - abs(dir.y), 0.0), 2.0);
+        let starfield = step(0.992, hash(floor(dir * 190.0)));
+        let cloud = fbm(vec3<f32>(dir.xz * 7.0 + vec2<f32>(age * 0.08, 0.0), age * 0.12));
+        let corona = exp(-abs(dir.y - 0.18 - cloud * 0.08) * 13.0);
+        light += vec3<f32>(0.02, 0.005, 0.035) * eclipse;
+        light += vec3<f32>(1.0, 0.27, 0.035) * corona * charge * 1.7;
+        light += vec3<f32>(0.45, 0.08, 0.9) * pow(max(cloud, 0.0), 4.0) * charge;
+        light += vec3<f32>(starfield) * (1.0 - charge * 0.9);
+        dim = max(dim, eclipse * (0.82 + horizon * 0.12));
+    } else {
+        // Ground shadow and the warning sigil expanding under the target.
+        let shadow = (1.0 - smoothstep(12.0, 155.0, radial)) * charge * (1.0 - post);
+        dim = max(dim, shadow * 0.62);
+        let rune = exp(-abs(radial - (18.0 + charge * 92.0)) * 0.22);
+        let inner = exp(-abs(radial - (8.0 + sin(age * 5.0) * 1.2)) * 1.4);
+        let angle = atan2(p.z - impact_at.z, p.x - impact_at.x);
+        let spokes = pow(max(0.0, cos(angle * 16.0 + age * 1.8)), 24.0);
+        light += vec3<f32>(0.5, 0.08, 1.0) * (rune * spokes + inner) * charge * 1.8;
+        light += vec3<f32>(0.08, 0.01, 0.12) * shadow;
+    }
+
+    // The descending core: a black sphere wrapped in layered, rotating plasma.
+    if (age < 4.6 && along > 0.0) {
+        let fall = smoothstep(0.0, 4.6, age);
+        let centre = impact_at + vec3<f32>(0.0, 175.0 * (1.0 - fall), 0.0);
+        let t = dot(centre, dir);
+        let d = length(dir * max(t, 0.0) - centre);
+        if (t > 0.0 && t < surface + 30.0) {
+            let n = normalize(dir * t - centre);
+            let swirl = fbm(n * 8.0 + vec3<f32>(0.0, age * 1.8, 0.0));
+            let shell = exp(-abs(d - (10.0 + swirl * 4.0)) * 0.45);
+            let ring = exp(-abs(d - 18.0 - sin(age * 4.0 + atan2(n.z, n.x) * 5.0) * 2.0) * 0.8);
+            light += vec3<f32>(1.0, 0.19, 0.025) * shell * 3.0;
+            light += vec3<f32>(0.55, 0.12, 1.0) * ring * 2.2;
+            light += vec3<f32>(1.0, 0.75, 0.3) * exp(-d * 0.12) * 0.7;
+        }
+    }
+
+    // Detonation: white-hot centre, several expanding shock fronts and radial
+    // filaments. Their irregularity comes from layered world-space noise.
+    if (post > 0.5) {
+        let wave_a = impact * 72.0;
+        let wave_b = impact * 49.0;
+        let wave_c = impact * 29.0;
+        let noise_r = fbm((p - impact_at) * 0.055);
+        let jagged = noise_r * 7.0;
+        let ring_a = exp(-abs(radial - wave_a - jagged) * 0.16);
+        let ring_b = exp(-abs(radial - wave_b + jagged * 0.7) * 0.22);
+        let ring_c = exp(-abs(radial - wave_c) * 0.3);
+        let cracks = pow(max(1.0 - abs(noise((p - impact_at) * 0.12) * 2.0 - 1.0), 0.0), 7.0);
+        let spokes = pow(max(0.0, cos(atan2(p.z - impact_at.z, p.x - impact_at.x) * 11.0
+            + noise_r * 5.0)), 18.0);
+        if (!sky) {
+            light += vec3<f32>(1.0, 0.23, 0.015) * ring_a * fade * 3.8;
+            light += vec3<f32>(0.55, 0.12, 1.0) * ring_b * fade * 2.5;
+            light += vec3<f32>(0.08, 0.65, 1.0) * ring_c * fade * 1.8;
+            light += vec3<f32>(1.0, 0.18, 0.015) * cracks * spokes
+                * step(radial, wave_a) * fade * 4.0;
+            dim = max(dim, (1.0 - smoothstep(0.0, 190.0, radial)) * fade * 0.9);
+        } else {
+            light += vec3<f32>(1.0, 0.55, 0.16) * exp(-impact * 0.5) * 2.2;
+            light += vec3<f32>(0.6, 0.12, 1.0) * pow(max(noise(dir * 28.0 + vec3<f32>(age)), 0.0), 5.0) * fade;
+        }
+
+        // A towering, turbulent mushroom column, sampled along the view ray.
+        if (along > 0.0 && along < surface + 120.0) {
+            let plume_base = impact_at + vec3<f32>(0.0, 7.0, 0.0);
+            let plume_axis = normalize(vec3<f32>(0.0, 1.0, 0.0));
+            let q = dir * along - plume_base;
+            let height = max(q.y, 0.0);
+            let width = 12.0 + height * 0.34 + impact * 5.0;
+            let lateral = length(q.xz) / max(width, 1.0);
+            let turbulence = fbm(q * 0.035 + vec3<f32>(0.0, -age * 0.5, 0.0));
+            let stem = exp(-lateral * lateral * 2.0) * exp(-max(height - impact * 16.0, 0.0) * 0.012);
+            let cap = exp(-abs(length(q.xz) - (22.0 + impact * 9.0)) * 0.045)
+                * exp(-abs(height - (28.0 + impact * 7.0)) * 0.035);
+            let smoke = (stem * (0.35 + turbulence) + cap * 1.8) * fade;
+            light += mix(vec3<f32>(0.12, 0.035, 0.2), vec3<f32>(0.9, 0.19, 0.025),
+                clamp(turbulence + 0.35, 0.0, 1.0)) * smoke;
+            dim = max(dim, clamp(smoke * 0.55, 0.0, 0.82));
+        }
+
+        // Lightning forks around the blast, plus hundreds of incandescent debris
+        // trails. Hash-based trajectories keep the effect deterministic.
+        if (along > 0.0) {
+            let lightning = pow(max(noise(vec3<f32>(dir * 43.0, impact * 2.0)), 0.0), 9.0);
+            light += vec3<f32>(0.35, 0.7, 1.0) * lightning * exp(-impact * 0.45) * 5.0;
+            for (var i = 0; i < 84; i++) {
+                let n = f32(i);
+                let angle = hash(vec3<f32>(n, 2.0, 7.0)) * 6.28318;
+                let speed = 18.0 + hash(vec3<f32>(n, 3.0, 7.0)) * 74.0;
+                let up = 12.0 + hash(vec3<f32>(n, 4.0, 7.0)) * 62.0;
+                let v = vec3<f32>(cos(angle) * speed, up, sin(angle) * speed);
+                let at = impact_at + v * impact - vec3<f32>(0.0, 5.0 * impact * impact, 0.0);
+                let before = at - v * 0.09;
+                if (length(at) < surface + 20.0) {
+                    let d = pass_distance(dir, before, at);
+                    let ember = exp(-d * 1.5) * (1.0 - smoothstep(3.0, 10.0, impact));
+                    light += mix(vec3<f32>(1.0, 0.68, 0.2), vec3<f32>(0.4, 0.7, 1.0),
+                        hash(vec3<f32>(n, 8.0, 7.0))) * ember * fade * 1.7;
+                }
+            }
+        }
+        // The central flash lingers as a brilliant, lens-like afterimage.
+        if (along > 0.0) {
+            light += vec3<f32>(1.0, 0.9, 0.72) * exp(-impact * 2.2)
+                * 7.0 / (1.0 + miss * miss * 0.002);
+        }
+        light += vec3<f32>(1.0, 0.94, 0.82) * exp(-impact * 7.0) * 2.0;
+    }
+
+    return vec4<f32>(light, clamp(dim, 0.0, 1.0));
+}
+
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = pos.xy / fx.screen.xy;
@@ -1808,6 +2042,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dir = normalize(unproject(uv, 0.5));
     let surface = select(10000.0, length(unproject(uv, max(raw, 0.000001))), raw > 0.0);
     // The menu and the black hole draw on their own.
+    if (fx.data[2].x > 5.5) { return worldbreaker(pos, dir, surface); }
     if (fx.data[2].x > 4.5) { return moonfall(pos, dir, surface); }
     if (fx.data[2].x > 3.5) { return aim_marker(dir, surface); }
     if (fx.data[2].x > 2.5) { return constellation(pos, dir, surface); }
