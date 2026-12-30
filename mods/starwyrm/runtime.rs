@@ -248,6 +248,7 @@ pub(super) fn server_tick(game: &mut Game<'_>) {
     hole_tick(game);
     burn_tick(game);
     moon_tick(game);
+    erase_tick(game);
     let blasts = std::mem::take(&mut *BLASTS.lock().unwrap_or_else(|e| e.into_inner()));
     for [x, y, z] in blasts {
         let source = super::explosion::ExplosionSource::default();
@@ -396,7 +397,7 @@ const ABILITIES: [(&str, &str); 5] = [
     ("Singularity", "A black hole that eats the land"),
     ("Constellation", "Draw with stars, then set them alight"),
     ("Moonfall", "Bring down the moon. Stand well back"),
-    ("WORLDBREAKER", "A titan's hand tears the sky open and punches a vast crater"),
+    ("The Unmaking", "Erase a piece of the world. Run"),
 ];
 
 /// Seconds a black hole feeds before it collapses, and the collapse.
@@ -457,9 +458,6 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
         hole.collapse = hole.collapse.or(Some(Instant::now()));
         return;
     }
-    if lock(&WORLDBREAKER).take().is_some() {
-        return;
-    }
     // B also backs out of aiming and drawing.
     if lock(&AIM).take().is_some() {
         return;
@@ -480,7 +478,7 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
     };
     let side = glam::DVec3::new(-flat.z, 0.0, flat.x);
     let orbs = std::array::from_fn(|i| {
-        let across = (i as f64 - (ABILITIES.len() - 1) as f64 / 2.0) * 0.42;
+        let across = (i as f64 - (ABILITIES.len() - 1) as f64 / 2.0) * 0.34;
         (flat + side * across + glam::DVec3::Y * 0.08).normalize()
     });
     *menu = Some(Menu {
@@ -515,11 +513,7 @@ pub(super) fn click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
         0 => wyrm_key(game, KeyCode::KeyB),
         1 | 3 | 4 => {
             *lock(&AIM) = Some(picked);
-            game.send_overlay_message(Text::literal(if picked == 4 {
-                "WORLDBREAKER: left-click to mark the impact. Right-click to cancel"
-            } else {
-                "Left-click: place it. Right-click: cancel"
-            }));
+            game.send_overlay_message(Text::literal("Left-click: place it. Right-click: cancel"));
         }
         _ => {
             *lock(&SKY) = Some(Sky {
@@ -596,19 +590,6 @@ const AFTER: f64 = 12.0;
 const MOON_CRATER: (f64, f64, f64) = (48.0, 28.0, 24.0);
 const MOON_AWAY: f64 = 80.0;
 
-/// Worldbreaker: a delayed tectonic detonation with a colossal glassing crater.
-const WORLD_BREAK: f64 = 4.6;
-const WORLD_END: f64 = 13.5;
-const WORLD_CRATER: (f64, f64, f64) = (52.0, 31.0, 27.0);
-
-struct Worldbreaker {
-    born: Instant,
-    target: glam::DVec3,
-    detonated: bool,
-}
-static WORLDBREAKER: Mutex<Option<Worldbreaker>> = Mutex::new(None);
-static WORLD_IMPACTS: Mutex<Vec<[f64; 3]>> = Mutex::new(Vec::new());
-
 struct Moon {
     born: Instant,
     target: glam::DVec3,
@@ -616,6 +597,26 @@ struct Moon {
     hit: bool,
 }
 static MOON: Mutex<Option<Moon>> = Mutex::new(None);
+
+/// The Unmaking: the void's final radius, when it ignites, how long it takes
+/// to grow, when it folds shut, when it is all over, and how near it may be.
+const VOID: f64 = 72.0;
+const WAKE: f64 = 4.0;
+const GROW: f64 = 20.0;
+const SHUT: f64 = 27.0;
+const DONE: f64 = 36.0;
+const VOID_AWAY: f64 = 95.0;
+
+struct Unmaking {
+    born: Instant,
+    centre: glam::DVec3,
+}
+static UNMAKING: Mutex<Option<Unmaking>> = Mutex::new(None);
+static UNMAKE: Mutex<Vec<[f64; 3]>> = Mutex::new(Vec::new());
+static ERASING: Mutex<Option<Erase>> = Mutex::new(None);
+/// Tenths of a block the server has erased out to, so the void never shows
+/// further than the land is really gone.
+static ERASED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static IMPACTS: Mutex<Vec<[f64; 3]>> = Mutex::new(Vec::new());
 static SKY: Mutex<Option<Sky>> = Mutex::new(None);
 /// Constellations for the built-in server to burn in, and the one burning.
@@ -651,10 +652,10 @@ fn placing_click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
         if pressed {
             *aim = None;
             if left {
-                if what == 3 {
+                if what == 4 {
+                    unmake(game);
+                } else if what == 3 {
                     drop_moon(game);
-                } else if what == 4 {
-                    drop_worldbreaker(game);
                 } else if let Some(ground) = aimed_ground(game, 26.0) {
                     open_hole(game, ground);
                 }
@@ -687,19 +688,16 @@ fn placing_click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
 fn aim_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
     let what = (*lock(&AIM))?;
     let moon = what == 3;
-    let worldbreaker = what == 4;
-    // Keep the preview on the exact same range as the eventual placement.
-    let least = if moon { MOON_AWAY } else if worldbreaker { 105.0 } else { 26.0 };
+    let void = what == 4;
+    let least = if void { VOID_AWAY } else if moon { MOON_AWAY } else { 26.0 };
     let ground = aimed_ground(game, least)?;
     let mut data = [0.0; 16];
     data[0] = EPOCH.elapsed().as_secs_f32();
     data[8] = 4.0;
-    // Reach, ghost radius and height. Worldbreaker previews its sky-rift above
-    // the selected impact point and the full crater footprint.
-    data[1] = if moon { MOON_CRATER.0 as f32 } else if worldbreaker { WORLD_CRATER.0 as f32 } else { 16.0 };
-    data[2] = if moon { 36.0 } else if worldbreaker { 14.0 } else { 2.3 };
-    data[3] = if moon { 30.0 } else if worldbreaker { 214.0 } else { 11.0 };
-    data[4] = if worldbreaker { 1.0 } else { 0.0 };
+    // How far its harm reaches, and the size and height of the ghost.
+    data[1] = if void { VOID as f32 } else if moon { MOON_CRATER.0 as f32 } else { 16.0 };
+    data[2] = if void { 10.0 } else if moon { 36.0 } else { 2.3 };
+    data[3] = if void { 4.0 } else if moon { 30.0 } else { 11.0 };
     Some(SceneEffect {
         shader: SHADER,
         data,
@@ -727,54 +725,6 @@ fn drop_moon(game: &mut Game<'_>) {
     } else {
         "The moon is falling (only visual on a server)"
     }));
-}
-
-/// Mark a distant impact point and let the sky announce the catastrophe.
-fn drop_worldbreaker(game: &mut Game<'_>) {
-    let Some(target) = aimed_ground(game, 105.0) else {
-        return;
-    };
-    *lock(&WORLDBREAKER) = Some(Worldbreaker {
-        born: Instant::now(),
-        target,
-        detonated: false,
-    });
-    game.send_overlay_message(Text::literal(if game.integrated.is_some() {
-        "WORLDBREAKER: the sky is splitting. A colossal fist is coming through."
-    } else {
-        "WORLDBREAKER: colossal visual impact (world damage requires integrated server)"
-    }));
-}
-
-/// The Worldbreaker effect: a branching sky wound, a titan's hand, and its impact,
-/// concentric plasma rings, branching lightning and a long-lived impact plume.
-fn worldbreaker_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
-    let singleplayer = game.integrated.is_some();
-    let mut guard = lock(&WORLDBREAKER);
-    let expired = guard.as_ref().is_some_and(|w| {
-        w.born.elapsed().as_secs_f64() > WORLD_END
-    });
-    if expired || game.player.is_none() {
-        *guard = None;
-    }
-    let world = guard.as_mut()?;
-    let age = world.born.elapsed().as_secs_f64();
-    if age >= WORLD_BREAK && !world.detonated {
-        world.detonated = true;
-        if singleplayer {
-            lock(&WORLD_IMPACTS).push(world.target.to_array());
-        }
-    }
-
-    let mut data = [0.0; 16];
-    data[0] = age as f32;
-    data[1] = WORLD_BREAK as f32;
-    data[8] = 6.0;
-    Some(SceneEffect {
-        shader: SHADER,
-        data,
-        points: vec![(world.target, 0.0)],
-    })
 }
 
 fn moon_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
@@ -808,26 +758,6 @@ fn moon_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
 }
 
 fn moon_tick(game: &mut Game<'_>) {
-    for [x, y, z] in std::mem::take(&mut *lock(&WORLD_IMPACTS)) {
-        // A central godfall and eight satellite detonations make the impact
-        // read as a continent-sized shock front rather than one ordinary blast.
-        let offsets = [
-            (0.0, 0.0, 0.0, 18.0),
-            (31.0, 0.0, 11.0, 10.0), (-31.0, 0.0, 11.0, 10.0),
-            (11.0, 0.0, 31.0, 10.0), (11.0, 0.0, -31.0, 10.0),
-            (-22.0, 0.0, 22.0, 9.0), (-22.0, 0.0, -22.0, 9.0),
-            (22.0, 0.0, 22.0, 9.0), (22.0, 0.0, -22.0, 9.0),
-        ];
-        for (dx, dy, dz, power) in offsets {
-            let source = super::explosion::ExplosionSource::default();
-            if let Err(error) = game.explode([x + dx, y + dy + 2.0, z + dz], power, source) {
-                log::warn!("Worldbreaker: impact blast failed: {error}");
-            }
-        }
-        if game.ui.rules.bool("mob_griefing") {
-            *lock(&CRATERING) = crater([x, y, z], WORLD_CRATER);
-        }
-    }
     for [x, y, z] in std::mem::take(&mut *lock(&IMPACTS)) {
         for (dx, dz, power) in [(0.0, 0.0, 16.0), (30.0, 0.0, 9.0), (-30.0, 0.0, 9.0), (0.0, 30.0, 9.0), (0.0, -30.0, 9.0)] {
             let source = super::explosion::ExplosionSource::default();
@@ -838,6 +768,185 @@ fn moon_tick(game: &mut Game<'_>) {
         if game.ui.rules.bool("mob_griefing") {
             *lock(&CRATERING) = crater([x, y, z], MOON_CRATER);
         }
+    }
+}
+
+fn unmake(game: &mut Game<'_>) {
+    let Some(ground) = aimed_ground(game, VOID_AWAY) else {
+        return;
+    };
+    ERASED.store(0, std::sync::atomic::Ordering::Relaxed);
+    *lock(&UNMAKING) = Some(Unmaking {
+        born: Instant::now(),
+        centre: ground,
+    });
+    if game.integrated.is_some() {
+        lock(&UNMAKE).push(ground.to_array());
+    }
+    game.send_overlay_message(Text::literal(if game.integrated.is_some() {
+        "Reality is breaking"
+    } else {
+        "Reality is breaking (only visual on a server)"
+    }));
+}
+
+/// How far the void means to have reached, `t` seconds after it was called.
+fn void_radius(t: f64) -> f64 {
+    let x = ((t - WAKE) / GROW).clamp(0.0, 1.0);
+    // A lurch at first, then a steady swell.
+    VOID * (0.12 * smooth(0.0, 0.05, x) + 0.88 * x.powf(0.8))
+}
+
+fn unmaking_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
+    let server = game.integrated.is_some() && game.ui.rules.bool("mob_griefing");
+    let mut guard = lock(&UNMAKING);
+    let over = guard
+        .as_ref()
+        .is_some_and(|u| u.born.elapsed().as_secs_f64() > DONE);
+    if over || game.player.is_none() {
+        *guard = None;
+    }
+    let u = guard.as_ref()?;
+    let age = u.born.elapsed().as_secs_f64();
+    let mut radius = void_radius(age);
+    if server {
+        let erased = ERASED.load(std::sync::atomic::Ordering::Relaxed);
+        radius = radius.min(f64::from(erased) / 10.0 + 2.0);
+    }
+    radius *= 1.0 - smooth(SHUT, SHUT + 2.0, age);
+    let mut data = [0.0; 16];
+    data[0] = age as f32;
+    data[1] = radius as f32;
+    data[8] = 6.0;
+    Some(SceneEffect {
+        shader: SHADER,
+        data,
+        points: vec![(u.centre, 0.0)],
+    })
+}
+
+/// The server's side of the void: a sphere erased one thin shell at a time,
+/// worked out as it goes, as the whole would be millions of cells.
+struct Erase {
+    centre: [i32; 3],
+    ticks: u64,
+    /// Out to here the shells have been listed.
+    listed: f64,
+    shell: Vec<[i32; 3]>,
+}
+
+fn shell(centre: [i32; 3], inner: f64, outer: f64) -> Vec<[i32; 3]> {
+    let [cx, cy, cz] = centre;
+    let reach = outer.ceil() as i32;
+    let mut cells = Vec::new();
+    for x in -reach..=reach {
+        for z in -reach..=reach {
+            let flat = f64::from(x * x + z * z);
+            if flat >= outer * outer {
+                continue;
+            }
+            let top = (outer * outer - flat).sqrt() as i32;
+            let hole = if flat < inner * inner {
+                (inner * inner - flat).sqrt() as i32
+            } else {
+                -1
+            };
+            for y in -top..=top {
+                let d = flat + f64::from(y * y);
+                // Top down, so what is popped last is highest.
+                if y.abs() >= hole && d >= inner * inner && d < outer * outer {
+                    cells.push([cx + x, cy + y, cz + z]);
+                }
+            }
+        }
+    }
+    cells
+}
+
+fn erase_tick(game: &mut Game<'_>) {
+    let fresh = std::mem::take(&mut *lock(&UNMAKE));
+    let mut erasing = lock(&ERASING);
+    if let Some(&at) = fresh.last() {
+        *erasing = Some(Erase {
+            centre: at.map(|v| v.floor() as i32),
+            ticks: 0,
+            listed: 0.0,
+            shell: Vec::new(),
+        });
+    }
+    let Some(job) = erasing.as_mut() else {
+        return;
+    };
+    job.ticks += 1;
+    let time = job.ticks as f64 / 20.0;
+    // Mobs are drawn in while it stands.
+    let [cx, cy, cz] = job.centre.map(f64::from);
+    for mob in &mut game.mobs {
+        let (dx, dy, dz) = (cx - mob.position.x, cy - mob.position.y, cz - mob.position.z);
+        let far = (dx * dx + dy * dy + dz * dz).sqrt();
+        if far < VOID * 1.5 && far > 1.0 && time < SHUT {
+            mob.velocity.x += dx / far * 0.11;
+            mob.velocity.y += dy / far * 0.05 + 0.07;
+            mob.velocity.z += dz / far * 0.11;
+        }
+    }
+    if !game.ui.rules.bool("mob_griefing") {
+        *erasing = None;
+        return;
+    }
+    let registry = &game.pack.assets.registry;
+    let states = ["minecraft:air", "minecraft:blackstone", "minecraft:crying_obsidian"]
+        .map(|name| registry.default_state(name));
+    let [Some(air), Some(stone), Some(weeping)] = states else {
+        return;
+    };
+    // Blocks changed and cells looked at, each tick.
+    let (mut changed, mut looked) = (0, 0);
+    let wanted = void_radius(time);
+    while changed < 4000 && looked < 60_000 {
+        let Some(at) = job.shell.pop() else {
+            ERASED.store((job.listed * 10.0) as u32, std::sync::atomic::Ordering::Relaxed);
+            if job.listed >= wanted {
+                break;
+            }
+            let next = (job.listed + 2.0).min(VOID);
+            job.shell = shell(job.centre, job.listed, next);
+            job.listed = next;
+            continue;
+        };
+        looked += 1;
+        let [x, y, z] = at;
+        let old = game.world.block(x, y, z);
+        if game.world.is_air(old) {
+            continue;
+        }
+        let lasting = game.pack.assets.registry.state(old).is_some_and(|s| {
+            ["bedrock", "barrier", "portal", "command_block", "reinforced"]
+                .iter()
+                .any(|n| s.name.contains(n))
+        });
+        // No updates: water and sand stay where the void leaves them.
+        if !lasting && game.place_state(at, air, true, true).is_ok() {
+            changed += 1;
+        }
+    }
+    // Finished: a scorched, weeping skin where it stopped.
+    if job.listed >= VOID && job.shell.is_empty() {
+        for at in shell(job.centre, VOID, VOID + 1.2) {
+            let [x, y, z] = at;
+            if y > job.centre[1] || game.world.is_air(game.world.block(x, y, z)) {
+                continue;
+            }
+            let skin = if (x * 31 + y * 17 + z * 13).rem_euclid(11) == 0 {
+                weeping
+            } else {
+                stone
+            };
+            if let Err(error) = game.place_state(at, skin, true, true) {
+                log::debug!("Starwyrm: could not scorch: {error:?}");
+            }
+        }
+        *erasing = None;
     }
 }
 
@@ -1127,17 +1236,16 @@ pub(super) fn frame(game: &mut Game<'_>, batch: &mut HudBatch) {
     if game.player.is_none() {
         *lock(&MENU) = None;
         *lock(&AIM) = None;
-        *lock(&WORLDBREAKER) = None;
     }
-    let worldbreaker = worldbreaker_effect(game);
     let wyrm = wyrm_effect(game);
     let hole = hole_effect(game);
     let aim = aim_effect(game);
     let sky = sky_effect(game);
     let moon = moon_effect(game);
+    let unmaking = unmaking_effect(game);
     let effect = menu_effect(game, batch)
         .or(aim)
-        .or(worldbreaker)
+        .or(unmaking)
         .or(moon)
         .or(sky)
         .or(wyrm)
@@ -1340,10 +1448,12 @@ fn serpent(q: vec2<f32>, t: f32) -> f32 {
 fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     let age = fx.data[0].x;
     let over = i32(fx.data[2].y);
-    // The menu is an actual white-void scene, not a transparent overlay.
-    // Keep the background opaque from the first frame; the orbs themselves
-    // still ease in below. Returning alpha=0 during the old depth sweep could
-    // make the scene-effect compositor expose its black clear colour.
+    // The white sweeps outwards from the player.
+    let reached = age * 70.0;
+    var cover = smoothstep(0.0, 4.0, reached - surface);
+    if (surface > 9000.0) { cover = smoothstep(0.1, 0.45, age); }
+    // And then everything, however far.
+    cover = max(cover, smoothstep(0.45, 0.7, age));
     var colour = vec3<f32>(0.93, 0.94, 0.97) - vec3<f32>(0.05, 0.04, 0.0) * max(dir.y, 0.0);
     // A faint floor, so there is somewhere to stand.
     if (dir.y < -0.02) {
@@ -1359,7 +1469,7 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
         let front = dot(dir, c);
         if (front < 0.8) { continue; }
         let size = select(0.13, 0.155, over == i);
-        let pop = smoothstep(0.0, 0.45, age);
+        let pop = smoothstep(0.2, 0.6, age);
         let q = vec2<f32>(dot(dir, side), dot(dir, up)) / front / (size * max(pop, 0.001));
         let r = length(q);
         // Its shadow on the white.
@@ -1373,6 +1483,11 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
             let d = serpent(q, age);
             orb = mix(orb, nebula(0.45 + q.x * 0.4 + age * 0.05) * 1.2, 1.0 - smoothstep(0.0, 0.025, d));
             orb += nebula(0.5) * exp(-max(d, 0.0) * 14.0) * 0.35;
+        } else if (i == 4) {
+            let shard = cracks(vec3<f32>(q * 2.6, age * 0.15));
+            orb = vec3<f32>(0.02, 0.0, 0.04) + vec3<f32>(0.8, 0.9, 1.0) * (1.0 - smoothstep(0.0, 0.09, shard.x)) * smoothstep(0.3, 0.7, r);
+            orb += vec3<f32>(0.6, 0.3, 1.0) * exp(-abs(r - 0.42 - 0.03 * sin(age * 5.0)) * 14.0);
+            orb *= smoothstep(0.3, 0.42, r);
         } else if (i == 3) {
             orb = vec3<f32>(0.1, 0.0, 0.02);
             let m = q - vec2<f32>(-0.18, -0.16);
@@ -1382,7 +1497,7 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
             let flame = noise(vec3<f32>(m * 8.0 - vec2<f32>(age * 3.0), 1.0));
             orb += vec3<f32>(1.0, 0.42, 0.05) * exp(-across * (5.0 - along * 2.0)) * step(0.0, along) * (0.4 + flame);
             let body = 1.0 - smoothstep(0.42, 0.45, length(m));
-            let lit = vec3<f32>(0.75, 0.72, 0.7) * (0.25 + rock) + vec3<f32>(1.0, 0.35, 0.05) * (1.0 - smoothstep(-0.45, 0.1, along)) * 1.2;
+            let lit = vec3<f32>(0.75, 0.72, 0.7) * (0.25 + rock) + vec3<f32>(1.0, 0.35, 0.05) * smoothstep(0.1, -0.45, along) * 1.2;
             orb = mix(orb, lit, body);
         } else if (i == 2) {
             orb = vec3<f32>(0.01, 0.02, 0.09) + nebula(0.6) * noise(vec3<f32>(q * 3.0, age * 0.3)) * 0.12;
@@ -1417,52 +1532,34 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     let centre = (pos.xy - fx.screen.xy * 0.5) / fx.screen.y;
     let ring = 1.0 - smoothstep(0.0, 0.002, abs(length(centre) - 0.012) - 0.0015);
     colour = mix(colour, vec3<f32>(0.1, 0.05, 0.2), ring);
-    return vec4<f32>(colour, 1.0);
+    return vec4<f32>(colour * cover, cover);
 }
 
-// --- ability aiming ---
-// A shared ground marker; Worldbreaker gets a broad footprint and a sky-rift ghost.
+// --- aiming the singularity ---
 fn aim_marker(dir: vec3<f32>, surface: f32) -> vec4<f32> {
     let t = fx.data[0].x;
     let ground = fx.points[0].xyz;
     let reach = fx.data[0].y;
     let ghost = fx.data[0].z;
     let c = ground + vec3<f32>(0.0, fx.data[0].w, 0.0);
-    let worldbreaker = fx.data[1].x > 0.5;
     let violet = vec3<f32>(0.65, 0.35, 1.0);
-    let rift_blue = vec3<f32>(0.25, 0.78, 1.0);
-    let colour = select(violet, rift_blue, worldbreaker);
     var light = vec3<f32>(0.0);
     if (surface < 9000.0) {
         let p = dir * surface;
         let r = distance(p.xz, ground.xz);
         let angle = atan2(p.z - ground.z, p.x - ground.x);
-        if (worldbreaker) {
-            let outer = exp(-abs(r - reach) * 0.32);
-            let spokes = pow(max(0.0, cos(angle * 18.0 - t * 1.2)), 22.0);
-            let inner = exp(-abs(r - 8.0 - sin(t * 3.0) * 1.5) * 1.4);
-            light += rift_blue * (outer * (0.35 + spokes) + inner) * 1.6
-                * step(abs(p.y - ground.y), max(reach * 0.75, 16.0));
-        } else {
-            // The reach of the singularity, turning.
-            let outer = exp(-abs(r - reach) * 1.5) * step(0.35, fract(angle * reach * 0.24 - t * 0.6));
-            let inner = exp(-abs(r - 4.0 - sin(t * 3.0)) * 3.0);
-            light += violet * (outer + inner) * 1.4 * step(abs(p.y - ground.y), max(reach * 0.75, 12.0));
-        }
+        // The reach of its pull, turning.
+        let outer = exp(-abs(r - reach) * 1.5) * step(0.35, fract(angle * reach * 0.24 - t * 0.6));
+        let inner = exp(-abs(r - 4.0 - sin(t * 3.0)) * 3.0);
+        light += violet * (outer + inner) * 1.4 * step(abs(p.y - ground.y), max(reach * 0.75, 12.0));
     }
-    // Where the effect will hang, seen through the world.
+    // Where it will hang, seen through everything.
     let along = dot(c, dir);
     if (along > 0.0) {
         let miss = length(dir * along - c);
-        if (worldbreaker) {
-            let portal = exp(-abs(miss - ghost) * 1.25);
-            let centre = exp(-miss * miss / max(ghost * ghost * 0.22, 0.01));
-            light += rift_blue * (portal + centre * 0.28) * 1.6;
-        } else {
-            light += violet * (exp(-abs(miss - ghost) * 3.0) + 0.3 * exp(-miss * miss * 0.3 / (ghost * 0.4)));
-        }
+        light += violet * (exp(-abs(miss - ghost) * 3.0) + 0.3 * exp(-miss * miss * 0.3 / (ghost * 0.4)));
     }
-    light += colour * exp(-pass_distance(dir, ground, c) * 7.0) * (0.35 + 0.3 * sin(t * 8.0));
+    light += violet * exp(-pass_distance(dir, ground, c) * 7.0) * (0.35 + 0.3 * sin(t * 8.0));
     return vec4<f32>(light, 0.0);
 }
 
@@ -1567,6 +1664,169 @@ fn constellation(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
         run += length_;
     }
     return vec4<f32>(light, dim);
+}
+
+// --- the unmaking ---
+// Broken-glass cells: (distance to the nearest edge, the cell's own number).
+fn cracks(p: vec3<f32>) -> vec2<f32> {
+    let cell = floor(p);
+    var first = 8.0;
+    var second = 8.0;
+    var id = 0.0;
+    for (var x = -1; x <= 1; x++) {
+        for (var y = -1; y <= 1; y++) {
+            for (var z = -1; z <= 1; z++) {
+                let c = cell + vec3<f32>(f32(x), f32(y), f32(z));
+                let d = distance(p, c + vec3<f32>(hash(c), hash(c + 19.0), hash(c + 47.0)));
+                if (d < first) { second = first; first = d; id = hash(c + 3.0); }
+                else if (d < second) { second = d; }
+            }
+        }
+    }
+    return vec2<f32>(second - first, id);
+}
+fn unmaking(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
+    let age = fx.data[0].x;
+    let radius = fx.data[0].y;
+    let c = fx.points[0].xyz;
+    var light = vec3<f32>(0.0);
+    let sky = surface > 9000.0;
+    let after = age - 29.0;
+    let mood = smoothstep(0.0, 3.0, age) * (1.0 - smoothstep(0.5, 6.0, after));
+    var dim = 0.6 * mood;
+    if (sky) { dim = 0.88 * mood; }
+    let to_c = normalize(c + vec3<f32>(0.0, 8.0, 0.0));
+    let away = acos(clamp(dot(dir, to_c), -1.0, 1.0));
+    // The sky splits, outwards from where it began.
+    if (sky && after < 0.0) {
+        let spread = smoothstep(0.0, 6.0, age) * 3.3;
+        let shard = cracks(dir * 5.0);
+        let fine = cracks(dir * 14.0 + 7.0);
+        let reached = smoothstep(0.0, 0.3, spread - away - shard.y * 0.4);
+        let line = (1.0 - smoothstep(0.0, 0.035, shard.x)) + (1.0 - smoothstep(0.0, 0.05, fine.x)) * 0.35 * exp(-away * 1.6);
+        let throb = 0.75 + 0.25 * sin(age * 9.0 - away * 8.0);
+        // Bright where it began, faint at the far side of the sky.
+        light += vec3<f32>(0.75, 0.85, 1.0) * line * reached * throb * (0.25 + 1.5 * exp(-away * 1.3));
+        // Each pane takes its own shade of wrong.
+        light += mix(vec3<f32>(0.2, 0.0, 0.3), vec3<f32>(0.0, 0.14, 0.24), shard.y) * reached * step(0.55, shard.y) * (0.2 + exp(-away * 1.2));
+    }
+    let p = dir * min(surface, 9000.0);
+    let d = distance(p, c);
+    // The land ahead of the void: splitting, then coming apart block by block.
+    if (!sky && after < 0.0) {
+        let spread = smoothstep(1.0, 6.0, age) * 20.0 + radius;
+        if (d < spread + 14.0) {
+            let split = cracks(p * 0.14);
+            let near = smoothstep(spread + 14.0, spread - 6.0, d);
+            light += vec3<f32>(0.65, 0.4, 1.0) * (1.0 - smoothstep(0.0, 0.07, split.x)) * near * 1.6;
+            let block = floor(p - dir * -0.02);
+            let going = smoothstep(radius + 9.0, radius + 1.0, d) * step(0.6, fract(hash(block) + age * 1.5));
+            let f = abs(fract(p) - 0.5);
+            let edge = step(0.42, max(max(min(f.x, f.y), min(f.y, f.z)), min(f.x, f.z)));
+            light += vec3<f32>(0.8, 0.9, 1.0) * going * (edge * 1.3 + 0.12) * step(4.0, age);
+        }
+    }
+    // The void itself.
+    let along = dot(c, dir);
+    let miss = length(dir * max(along, 0.0) - c);
+    var covered = false;
+    if (radius > 0.3) {
+        let h = along * along - dot(c, c) + radius * radius;
+        let t = along - sqrt(max(h, 0.0));
+        let inside_it = dot(c, c) < radius * radius;
+        if (h > 0.0 && along + sqrt(h) > 0.0 && (t < surface || inside_it)) {
+            covered = true;
+            let n = normalize(dir * max(t, 0.0) - c);
+            let facing = abs(dot(n, dir));
+            let shard = cracks(n * 4.5 + vec3<f32>(0.0, age * 0.25, 0.0));
+            let fine = cracks(n * 13.0 - vec3<f32>(age * 0.4));
+            var inner = vec3<f32>(step(0.99, hash(floor((dir - n * 0.25) * 120.0))));
+            inner += vec3<f32>(0.2, 0.02, 0.35) * pow(noise((dir + n) * 2.5 + vec3<f32>(age * 0.2)), 3.0);
+            let veins = (1.0 - smoothstep(0.0, 0.03, shard.x)) + (1.0 - smoothstep(0.0, 0.05, fine.x)) * 0.3;
+            inner += vec3<f32>(0.55, 0.35, 1.0) * veins * (0.35 + pow(1.0 - facing, 1.5));
+            // The rim splits into its colours.
+            let edge = 1.0 - facing;
+            inner += vec3<f32>(pow(edge, 3.0), pow(edge, 4.5), pow(edge, 2.2)) * 2.4;
+            light = inner;
+            dim = 1.0;
+        }
+        // The glow spilling off it.
+        if (along > 0.0 && !covered) {
+            let halo = miss - radius;
+            if (halo >= 0.0) {
+                light += (vec3<f32>(0.6, 0.35, 1.0) * exp(-halo * 0.22) + vec3<f32>(1.0, 0.9, 1.0) * exp(-halo * 1.3)) * 0.9;
+            } else {
+                // Behind the land: only its outline shows through.
+                light += vec3<f32>(0.6, 0.35, 1.0) * (exp(halo * 0.5) * 0.7 + 0.08);
+                dim = max(dim, 0.75);
+            }
+        }
+        // Lightning from its skin to the ground.
+        for (var i = 0; i < 9; i++) {
+            let n = f32(i);
+            let beat = floor(age * 7.0 + n * 0.37);
+            if (hash(vec3<f32>(n, beat, 1.0)) < 0.45) { continue; }
+            let a0 = hash(vec3<f32>(n, beat, 2.0)) * 6.283;
+            var joint = c + vec3<f32>(cos(a0), 0.35, sin(a0)) * radius;
+            let to = c + vec3<f32>(cos(a0 + 0.3), 0.0, sin(a0 + 0.3)) * (radius + 9.0 + 14.0 * hash(vec3<f32>(n, beat, 3.0)));
+            let root = joint;
+            for (var k = 1; k <= 5; k++) {
+                let f = f32(k) / 5.0;
+                var next = mix(root, to, f);
+                if (k < 5) { next += (vec3<f32>(hash(vec3<f32>(n, beat, f)), hash(vec3<f32>(beat, n, f)), hash(vec3<f32>(f, beat, n))) - 0.5) * 9.0; }
+                if (length(joint) < surface + 3.0) {
+                    let off = pass_distance(dir, joint, next);
+                    light += vec3<f32>(0.8, 0.75, 1.0) * (exp(-off * 5.0) + exp(-off * 0.9) * 0.18);
+                }
+                joint = next;
+            }
+        }
+    }
+    // Pieces of the world falling upwards into it.
+    if (age > 2.0 && age < 28.0) {
+        for (var i = 0; i < 90; i++) {
+            let n = f32(i);
+            let life = fract(age * (0.18 + 0.15 * hash(vec3<f32>(n, 1.0, 7.0))) + hash(vec3<f32>(n, 2.0, 7.0)));
+            let angle = hash(vec3<f32>(n, 3.0, 7.0)) * 6.283 + life * 2.5;
+            let wide = (radius + 6.0 + 30.0 * hash(vec3<f32>(n, 4.0, 7.0))) * (1.0 - life * life * 0.75);
+            let at = c + vec3<f32>(cos(angle) * wide, life * life * (10.0 + radius * 0.6), sin(angle) * wide);
+            let t = dot(at, dir);
+            if (t > 0.0 && t < surface && distance(at, c) > radius) {
+                let size = (0.5 + hash(vec3<f32>(n, 5.0, 7.0))) * (1.0 - life * 0.5);
+                let off = length(dir * t - at);
+                if (off < size) {
+                    light = vec3<f32>(0.07, 0.05, 0.1) + vec3<f32>(0.6, 0.4, 1.0) * pow(off / size, 3.0);
+                    dim = 1.0;
+                } else {
+                    light += vec3<f32>(0.6, 0.4, 1.0) * exp(-(off - size) * 4.0) * 0.3 * life;
+                }
+            }
+        }
+    }
+    // It draws breath, folds shut, and breaks.
+    if (age >= 27.0 && after < 0.0 && along > 0.0) {
+        let k = (age - 27.0) / 2.0;
+        light += vec3<f32>(0.9, 0.85, 1.0) * k * k * 3.0 / (miss * miss * 0.02 + 0.6);
+        light += vec3<f32>(0.7, 0.6, 1.0) * exp(-abs(miss - (1.0 - k) * 110.0) * 0.25) * k;
+    }
+    if (after >= 0.0) {
+        let fade = 1.0 - smoothstep(3.0, 7.0, after);
+        let front = after * 110.0;
+        if (along > 0.0) {
+            light += vec3<f32>(0.75, 0.8, 1.0) * exp(-abs(miss - front) * 0.12) * exp(-after * 0.9) * 2.2;
+            light += vec3<f32>(0.75, 0.8, 1.0) * exp(-abs(miss - front * 0.6) * 0.3) * exp(-after * 1.1) * 1.4;
+        }
+        // The glass of the sky comes down.
+        let fall = dir + vec3<f32>(0.0, after * after * 0.035, 0.0);
+        let shard = cracks(fall * 9.0);
+        if (dir.y > -0.05) {
+            let piece = step(0.72, shard.y) * (1.0 - smoothstep(0.02, 0.12, shard.x));
+            let glint = step(0.9, shard.y) * (0.4 + 0.6 * sin(after * 9.0 + shard.y * 90.0));
+            light += vec3<f32>(0.8, 0.9, 1.0) * (piece * 1.1 + max(glint, 0.0) * 0.4) * fade * step(dot(vec3<f32>(1.0), vec3<f32>(f32(sky))), 1.5) * f32(sky);
+        }
+        light += vec3<f32>(1.0) * exp(-after * 2.6) * 1.8;
+    }
+    return vec4<f32>(light, clamp(dim, 0.0, 1.0));
 }
 
 // --- moonfall ---
@@ -1920,238 +2180,6 @@ fn hole(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     return vec4<f32>(light, clamp(dim, 0.0, 1.0));
 }
 
-// --- WORLDBREAKER: a titan's hand tears through the sky and strikes the land ---
-fn hand_segment(hit: ptr<function, Hit>, d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) {
-    let t = hit_capsule(d, a, b, r);
-    if (t > 0.0 && t < (*hit).t) {
-        let p = d * t;
-        let ab = b - a;
-        let k = clamp(dot(p - a, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
-        *hit = Hit(t, normalize(p - a - ab * k + vec3<f32>(0.0001, 0.0001, 0.0001)), 0.0);
-    }
-}
-
-// A depth-tested, camera-relative hand made from overlapping stone capsules.
-// It emerges from the portal, spreads its fingers, then closes into a fist.
-fn skybreaker_hand(dir: vec3<f32>, impact_at: vec3<f32>, age: f32, impact_time: f32, surface: f32) -> Hit {
-    let up = vec3<f32>(0.0, 1.0, 0.0);
-    let horizontal = vec3<f32>(impact_at.x, 0.0, impact_at.z);
-    let front = normalize(-horizontal + vec3<f32>(0.001, 0.0, 0.0));
-    let side = normalize(cross(front, up) + vec3<f32>(0.001, 0.0, 0.0));
-    let fall = smoothstep(0.7, impact_time, age);
-    let after = max(age - impact_time, 0.0);
-    let bounce = 2.2 * exp(-after * 1.45) * sin(after * 17.0);
-    let centre = impact_at + up * (mix(170.0, 1.4, fall) + bounce);
-    let curl = smoothstep(0.9, 3.85, age);
-    let spread = 1.0 + 0.38 * (1.0 - curl);
-    let portal_top = impact_at + up * 218.0;
-
-    var hit = Hit(surface, vec3<f32>(0.0), 0.0);
-
-    // Long forearm reaching all the way back into the rift, with a broad wrist.
-    hand_segment(&hit, dir, centre + up * 5.0, portal_top, 5.3);
-    hand_segment(&hit, dir, centre + up * 5.0, centre + up * 27.0, 7.4);
-    hand_segment(&hit, dir, centre + up * 22.0, portal_top, 5.8);
-
-    // Palm and the raised ridge of four knuckles.
-    hand_segment(&hit, dir,
-        centre - side * 6.5 + up * 3.4 + front * 0.4,
-        centre + side * 6.5 + up * 3.4 + front * 0.4, 4.8);
-    hand_segment(&hit, dir,
-        centre - side * 5.6 + up * 4.8 + front * 2.6,
-        centre + side * 5.6 + up * 4.8 + front * 2.6, 3.3);
-    hand_segment(&hit, dir,
-        centre - side * 5.5 + up * 17.0,
-        centre + side * 5.5 + up * 17.0, 1.25);
-
-    // Four fingers: first extended toward the ground, then visibly curling shut.
-    for (var i = 0; i < 4; i++) {
-        let x = (f32(i) - 1.5) * 3.1;
-        let base = centre + side * (x * spread) + up * 3.8 + front * 2.4;
-        let joint = centre + side * (x * spread * 1.02)
-            + up * mix(-1.8, 1.2, curl) + front * 5.7;
-        let tip = centre + side * (x * spread * 0.91)
-            + up * mix(-6.5, 1.7, curl) + front * mix(7.4, 3.8, curl);
-        hand_segment(&hit, dir, base, joint, 2.45);
-        hand_segment(&hit, dir, joint, tip, 2.15);
-    }
-
-    // The thumb folds across the four fingers to make the final impact a fist.
-    let thumb_base = centre + side * 6.0 + up * 4.2 + front * 1.2;
-    let thumb_joint = centre + side * mix(7.0, 5.8, curl)
-        + up * mix(0.4, 1.7, curl) + front * 5.0;
-    let thumb_tip = centre + side * mix(6.0, 3.2, curl)
-        + up * mix(-1.8, 1.8, curl) + front * mix(6.5, 5.3, curl);
-    hand_segment(&hit, dir, thumb_base, thumb_joint, 2.8);
-    hand_segment(&hit, dir, thumb_joint, thumb_tip, 2.65);
-
-    return hit;
-}
-
-fn worldbreaker(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
-    let age = fx.data[0].x;
-    let impact_time = fx.data[0].y;
-    let impact_at = fx.points[0].xyz;
-    let charge = smoothstep(0.0, 3.8, age);
-    let after = max(age - impact_time, 0.0);
-    let landed = step(impact_time, age);
-    let fade = 1.0 - smoothstep(10.0, 13.5, age);
-    let sky = surface > 9000.0;
-    let p = dir * min(surface, 9000.0);
-    let radial = distance(p.xz, impact_at.xz);
-    let along = dot(impact_at, dir);
-    let miss = length(dir * max(along, 0.0) - impact_at);
-
-    var light = vec3<f32>(0.0);
-    var dim = 0.0;
-
-    // A wide shadow rolls across the ground while the sky begins to fracture.
-    if (!sky) {
-        let shadow = (1.0 - smoothstep(14.0, 155.0, radial)) * charge * (1.0 - landed * 0.38);
-        let rune = exp(-abs(radial - (22.0 + charge * 78.0)) * 0.2);
-        let inner = exp(-abs(radial - (8.0 + sin(age * 4.0) * 1.2)) * 1.25);
-        let angle = atan2(p.z - impact_at.z, p.x - impact_at.x);
-        let spokes = pow(max(0.0, cos(angle * 18.0 + age * 1.4)), 22.0);
-        light += vec3<f32>(0.22, 0.54, 1.0) * (rune * (0.25 + spokes) + inner) * charge * 1.8
-            * step(abs(p.y - impact_at.y), 7.0);
-        light += vec3<f32>(0.035, 0.008, 0.085) * shadow;
-        dim = max(dim, shadow * 0.46);
-    }
-
-    // The sky fractures around a huge wound. Branches are fixed in the rift's
-    // angular frame, so they stay aligned with the descending forearm.
-    if (sky) {
-        let portal = impact_at + vec3<f32>(0.0, 218.0, 0.0);
-        let axis = normalize(portal);
-        let right = normalize(cross(axis, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(0.001, 0.0, 0.0));
-        let vertical = normalize(cross(right, axis));
-        let facing = dot(dir, axis);
-        if (facing > 0.001) {
-            let q = vec2<f32>(dot(dir, right), dot(dir, vertical)) / facing;
-            let crack_strength = smoothstep(0.12, 0.7, age) * (1.0 - smoothstep(10.8, 13.2, age));
-            let opening = smoothstep(0.75, 1.7, age) * (1.0 - smoothstep(10.5, 12.5, age));
-            let bend = 0.045 * sin(q.y * 12.0 + age * 0.55)
-                + 0.018 * sin(q.y * 31.0 - age * 1.7)
-                + (noise(vec3<f32>(0.0, q.y * 9.0, age * 0.17)) - 0.5) * 0.025;
-            let ellipse = length(q * vec2<f32>(1.05, 2.25));
-            let mouth = (1.0 - smoothstep(0.56, 0.86, ellipse)) * opening;
-            let rim = exp(-abs(ellipse - 0.71) * 20.0) * opening;
-            let main_crack = exp(-abs(q.x - bend) * 150.0)
-                * (1.0 - smoothstep(0.58, 0.95, abs(q.y)));
-            var branches = 0.0;
-            for (var i = 0; i < 12; i++) {
-                let n = f32(i);
-                let y = (hash(vec3<f32>(n, 1.0, 2.0)) - 0.5) * 1.25;
-                let side_sign = select(-1.0, 1.0, hash(vec3<f32>(n, 3.0, 4.0)) > 0.5);
-                let reach = 0.12 + hash(vec3<f32>(n, 5.0, 6.0)) * 0.32;
-                let rise = (hash(vec3<f32>(n, 7.0, 8.0)) - 0.5) * 0.28;
-                let x = 0.045 * sin(y * 12.0 + age * 0.55) + 0.018 * sin(y * 31.0 - age * 1.7);
-                let a = vec2<f32>(x, y);
-                let b = vec2<f32>(x + side_sign * reach, y + rise);
-                let ab = b - a;
-                let h = clamp(dot(q - a, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
-                let distance_ = length(q - a - ab * h);
-                branches += exp(-distance_ * 105.0);
-            }
-            let cloud = fbm(vec3<f32>(q * 5.0, age * 0.12));
-            light += vec3<f32>(0.008, 0.002, 0.026) * mouth * 0.9;
-            light += mix(vec3<f32>(0.04, 0.025, 0.12), vec3<f32>(0.18, 0.42, 0.72), cloud)
-                * mouth * 0.38;
-            light += vec3<f32>(0.32, 0.68, 1.0) * (main_crack + branches * 0.12) * crack_strength * 2.2;
-            light += vec3<f32>(0.88, 0.22, 0.08) * (main_crack * 0.4 + branches * 0.05)
-                * crack_strength * (0.5 + 0.5 * sin(age * 9.0));
-            light += vec3<f32>(0.35, 0.75, 1.0) * rim * 1.8;
-            dim = max(dim, mouth * 0.94);
-        }
-        let stars = step(0.993, hash(floor(dir * 170.0)));
-        light += vec3<f32>(stars) * (1.0 - charge * 0.9);
-    }
-
-    // Draw the actual fist and the forearm with the world's depth in front of it.
-    let hand = skybreaker_hand(dir, impact_at, age, impact_time, surface);
-    let hand_alpha = smoothstep(0.35, 0.95, age) * (1.0 - smoothstep(10.0, 13.5, age));
-    if (hand.t < surface && hand_alpha > 0.001) {
-        let hand_p = dir * hand.t;
-        let grain = fbm(hand_p * 0.075 + vec3<f32>(0.0, age * 0.012, 0.0));
-        let fine = noise(hand_p * 0.28);
-        let fissures = pow(max(1.0 - abs(noise((hand_p - impact_at) * 0.19) * 2.0 - 1.0), 0.0), 9.0);
-        let facing_light = max(dot(hand.normal, normalize(vec3<f32>(-0.42, 0.82, -0.36))), 0.0);
-        let rim_light = pow(1.0 - abs(dot(hand.normal, dir)), 2.0);
-        var stone = mix(vec3<f32>(0.018, 0.024, 0.042), vec3<f32>(0.19, 0.23, 0.29),
-            clamp(grain * 0.82 + facing_light * 0.34 + fine * 0.08, 0.0, 1.0));
-        stone *= 0.28 + facing_light * 0.72;
-        stone += vec3<f32>(0.12, 0.42, 0.72) * rim_light * 0.72;
-        stone += vec3<f32>(1.0, 0.22, 0.035) * fissures * (0.35 + 0.65 * charge);
-        stone += vec3<f32>(0.18, 0.76, 1.0) * pow(fine, 8.0) * 0.45;
-        light = light * (1.0 - hand_alpha) + stone * hand_alpha;
-        dim = max(dim, hand_alpha);
-    }
-
-    // Ground shock fronts, molten fractures and a towering dust-and-ember plume.
-    if (landed > 0.5) {
-        let wave_a = after * 78.0;
-        let wave_b = after * 52.0;
-        let wave_c = after * 29.0;
-        let noise_r = fbm((p - impact_at) * 0.052);
-        let jagged = noise_r * 8.0;
-        let ring_a = exp(-abs(radial - wave_a - jagged) * 0.17);
-        let ring_b = exp(-abs(radial - wave_b + jagged * 0.6) * 0.24);
-        let ring_c = exp(-abs(radial - wave_c) * 0.32);
-        let cracks = pow(max(1.0 - abs(noise((p - impact_at) * 0.14) * 2.0 - 1.0), 0.0), 8.0);
-        if (!sky) {
-            light += vec3<f32>(1.0, 0.24, 0.025) * ring_a * fade * 3.5;
-            light += vec3<f32>(0.18, 0.68, 1.0) * ring_b * fade * 2.1;
-            light += vec3<f32>(0.65, 0.12, 1.0) * ring_c * fade * 1.25;
-            light += vec3<f32>(1.0, 0.19, 0.015) * cracks
-                * step(radial, wave_a) * fade * 3.0;
-            dim = max(dim, (1.0 - smoothstep(0.0, 145.0, radial)) * fade * 0.72);
-
-            let q = p - impact_at;
-            let height = max(q.y, 0.0);
-            let plume_width = 16.0 + height * 0.22 + after * 3.0;
-            let lateral = length(q.xz) / max(plume_width, 1.0);
-            let turbulence = fbm(q * 0.042 + vec3<f32>(0.0, -age * 0.42, 0.0));
-            let stem = exp(-lateral * lateral * 1.8) * exp(-max(height - after * 18.0, 0.0) * 0.018);
-            let cap = exp(-abs(length(q.xz) - (27.0 + after * 8.0)) * 0.035)
-                * exp(-abs(height - (32.0 + after * 6.0)) * 0.027);
-            let dust = (stem * (0.25 + turbulence) + cap * 1.35) * fade;
-            light += mix(vec3<f32>(0.11, 0.055, 0.13), vec3<f32>(0.82, 0.2, 0.045),
-                clamp(turbulence + 0.32, 0.0, 1.0)) * dust;
-            dim = max(dim, clamp(dust * 0.42, 0.0, 0.72));
-        } else {
-            light += vec3<f32>(0.5, 0.74, 1.0) * exp(-after * 0.5) * 1.1;
-        }
-
-        // Incandescent blocks arc out of the crater as the shock front expands.
-        if (after > 0.04 && after < 8.5) {
-            for (var i = 0; i < 36; i++) {
-                let n = f32(i);
-                let angle = hash(vec3<f32>(n, 12.0, 4.0)) * 6.28318;
-                let speed = 16.0 + hash(vec3<f32>(n, 13.0, 4.0)) * 66.0;
-                let lift = 14.0 + hash(vec3<f32>(n, 14.0, 4.0)) * 55.0;
-                let velocity = vec3<f32>(cos(angle) * speed, lift, sin(angle) * speed);
-                let at = impact_at + velocity * after - vec3<f32>(0.0, 4.8 * after * after, 0.0);
-                let before = at - velocity * 0.08;
-                if (length(at) < surface + 22.0) {
-                    let d = pass_distance(dir, before, at);
-                    let ember = exp(-d * 1.45) * exp(-after * 0.42);
-                    light += mix(vec3<f32>(1.0, 0.52, 0.12), vec3<f32>(0.25, 0.72, 1.0),
-                        hash(vec3<f32>(n, 15.0, 4.0))) * ember * fade * 2.0;
-                }
-            }
-        }
-
-        // The impact's white-hot afterimage fades quickly, leaving the crater lit.
-        if (along > 0.0) {
-            light += vec3<f32>(1.0, 0.91, 0.76) * exp(-after * 2.1)
-                * 6.0 / (1.0 + miss * miss * 0.003);
-        }
-        light += vec3<f32>(1.0, 0.93, 0.85) * exp(-after * 6.0) * 1.6;
-    }
-
-    return vec4<f32>(light, clamp(dim, 0.0, 1.0));
-}
-
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = pos.xy / fx.screen.xy;
@@ -2160,7 +2188,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dir = normalize(unproject(uv, 0.5));
     let surface = select(10000.0, length(unproject(uv, max(raw, 0.000001))), raw > 0.0);
     // The menu and the black hole draw on their own.
-    if (fx.data[2].x > 5.5) { return worldbreaker(pos, dir, surface); }
+    if (fx.data[2].x > 5.5) { return unmaking(pos, dir, surface); }
     if (fx.data[2].x > 4.5) { return moonfall(pos, dir, surface); }
     if (fx.data[2].x > 3.5) { return aim_marker(dir, surface); }
     if (fx.data[2].x > 2.5) { return constellation(pos, dir, surface); }
