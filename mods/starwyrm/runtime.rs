@@ -244,6 +244,7 @@ fn crater(centre: [f64; 3]) -> Vec<Cell> {
 /// then a crater spreading out from it over a second or so.
 pub(super) fn server_tick(game: &mut Game<'_>) {
     hole_tick(game);
+    burn_tick(game);
     let blasts = std::mem::take(&mut *BLASTS.lock().unwrap_or_else(|e| e.into_inner()));
     for [x, y, z] in blasts {
         let source = super::explosion::ExplosionSource::default();
@@ -383,9 +384,10 @@ struct Menu {
     opened: Instant,
     orbs: [glam::DVec3; ABILITIES.len()],
 }
-const ABILITIES: [(&str, &str); 2] = [
+const ABILITIES: [(&str, &str); 3] = [
     ("Starwyrm", "A dragon of night sky. U: supernova"),
     ("Singularity", "A black hole that eats the land"),
+    ("Constellation", "Draw with stars, then set them alight"),
 ];
 
 /// Seconds a black hole feeds before it collapses, and the collapse.
@@ -446,6 +448,17 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
         hole.collapse = hole.collapse.or(Some(Instant::now()));
         return;
     }
+    // B also backs out of aiming and drawing.
+    if std::mem::take(&mut *lock(&AIM)) {
+        return;
+    }
+    if let Some(sky) = lock(&SKY).take() {
+        // Already burning: let it finish.
+        if sky.lit.is_some() {
+            *lock(&SKY) = Some(sky);
+        }
+        return;
+    }
     let mut menu = lock(&MENU);
     if menu.take().is_some() {
         return;
@@ -455,7 +468,7 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
     };
     let side = glam::DVec3::new(-flat.z, 0.0, flat.x);
     let orbs = std::array::from_fn(|i| {
-        let across = (i as f64 - (ABILITIES.len() - 1) as f64 / 2.0) * 0.62;
+        let across = (i as f64 - (ABILITIES.len() - 1) as f64 / 2.0) * 0.5;
         (flat + side * across + glam::DVec3::Y * 0.08).normalize()
     });
     *menu = Some(Menu {
@@ -468,7 +481,8 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
 pub(super) fn click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
     let mut menu = lock(&MENU);
     let Some(open) = menu.as_ref() else {
-        return false;
+        drop(menu);
+        return placing_click(game, left, pressed);
     };
     if !pressed {
         return true;
@@ -477,7 +491,7 @@ pub(super) fn click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
         *menu = None;
         return true;
     }
-    let Some((eye, look, flat)) = gaze(game) else {
+    let Some((_, look, _)) = gaze(game) else {
         return true;
     };
     let Some(picked) = hovered(open, look) else {
@@ -485,30 +499,291 @@ pub(super) fn click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
     };
     *menu = None;
     drop(menu);
-    if picked == 0 {
-        wyrm_key(game, KeyCode::KeyB);
-    } else {
-        let v = |a: glam::DVec3| horizon_core::geometry::Vec3::new(a.x, a.y, a.z);
-        let far = eye + look * 80.0;
-        let hit = game.mob_world_base(&[]).clip_block(v(eye), v(far));
-        let mut ground = hit.map_or(far, |h| glam::DVec3::new(h.x, h.y, h.z));
-        if ground.distance(eye) < 30.0 {
-            let y = hit.map_or(eye.y - 1.62, |h| h.y);
-            ground = eye + flat * 30.0;
-            ground.y = y;
+    match picked {
+        0 => wyrm_key(game, KeyCode::KeyB),
+        1 => {
+            *lock(&AIM) = true;
+            game.send_overlay_message(Text::literal("Left-click: place it. Right-click: cancel"));
         }
-        *lock(&HOLE) = Some(Hole {
-            born: Instant::now(),
-            centre: ground + glam::DVec3::Y * 11.0,
-            collapse: None,
-            burst: false,
-        });
-        if game.integrated.is_some() {
-            *lock(&FEEDING) = Some(((ground + glam::DVec3::Y * 11.0).to_array(), 0));
+        _ => {
+            *lock(&SKY) = Some(Sky {
+                stars: Vec::new(),
+                lit: None,
+            });
+            game.send_overlay_message(Text::literal(
+                "Left-click: pin a star. Right-click: ignite",
+            ));
         }
-        game.send_overlay_message(Text::literal("Singularity. B collapses it"));
     }
     true
+}
+
+/// The block under the crosshair, or a point far along it.
+fn looked_at(game: &mut Game<'_>) -> Option<(glam::DVec3, bool)> {
+    let (eye, look, _) = gaze(game)?;
+    let v = |a: glam::DVec3| horizon_core::geometry::Vec3::new(a.x, a.y, a.z);
+    let far = eye + look * 96.0;
+    let hit = game.mob_world_base(&[]).clip_block(v(eye), v(far));
+    Some(hit.map_or((far, false), |h| (glam::DVec3::new(h.x, h.y, h.z), true)))
+}
+
+/// Where a black hole would feed: under the crosshair, but never so near that
+/// it takes the caster's own ground.
+fn hole_ground(game: &mut Game<'_>) -> Option<glam::DVec3> {
+    let (eye, _, flat) = gaze(game)?;
+    let (mut ground, hit) = looked_at(game)?;
+    if !hit {
+        ground.y = eye.y - 1.62;
+    }
+    let away = glam::DVec3::new(ground.x - eye.x, 0.0, ground.z - eye.z);
+    if away.length() < 26.0 {
+        let out = away.normalize_or(flat) * 26.0;
+        ground = glam::DVec3::new(eye.x + out.x, ground.y, eye.z + out.z);
+    }
+    Some(ground)
+}
+
+fn open_hole(game: &mut Game<'_>, ground: glam::DVec3) {
+    let centre = ground + glam::DVec3::Y * 11.0;
+    *lock(&HOLE) = Some(Hole {
+        born: Instant::now(),
+        centre,
+        collapse: None,
+        burst: false,
+    });
+    if game.integrated.is_some() {
+        *lock(&FEEDING) = Some((centre.to_array(), 0));
+    }
+    game.send_overlay_message(Text::literal("Singularity. B collapses it"));
+}
+
+/// The stars pinned so far, and when they were set alight.
+struct Sky {
+    stars: Vec<glam::DVec3>,
+    lit: Option<Instant>,
+}
+const MOST_STARS: usize = 8;
+/// Seconds the stars gather before burning, how fast the fire runs along the
+/// lines, and how long it lingers.
+const GATHER: f64 = 1.2;
+const RUN: f64 = 30.0;
+const LINGER: f64 = 4.0;
+
+/// For the pulsing of things that have no beginning of their own.
+static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+static AIM: Mutex<bool> = Mutex::new(false);
+static SKY: Mutex<Option<Sky>> = Mutex::new(None);
+/// Constellations for the built-in server to burn in, and the one burning.
+static BURNS: Mutex<Vec<Vec<[f64; 3]>>> = Mutex::new(Vec::new());
+static BURNING: Mutex<Option<Burn>> = Mutex::new(None);
+
+struct Burn {
+    /// `(distance along the lines, block, charred)`, the farthest first.
+    cells: Vec<(f64, [i32; 3], bool)>,
+    /// `(distance along the lines, star)` still to explode.
+    stars: Vec<(f64, [f64; 3])>,
+    ticks: u64,
+}
+
+fn path_length(stars: &[glam::DVec3]) -> f64 {
+    stars.windows(2).map(|w| w[0].distance(w[1])).sum()
+}
+
+fn ignite(game: &mut Game<'_>, sky: &mut Sky) {
+    sky.lit = Some(Instant::now());
+    if game.integrated.is_some() {
+        lock(&BURNS).push(sky.stars.iter().map(|s| s.to_array()).collect());
+        game.send_overlay_message(Text::literal("The sky falls"));
+    } else {
+        game.send_overlay_message(Text::literal("The sky falls (only visual on a server)"));
+    }
+}
+
+/// A click while the hole is aimed or stars are being pinned.
+fn placing_click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
+    let mut aim = lock(&AIM);
+    if *aim {
+        if pressed {
+            *aim = false;
+            if left && let Some(ground) = hole_ground(game) {
+                open_hole(game, ground);
+            }
+        }
+        return true;
+    }
+    let mut guard = lock(&SKY);
+    let Some(sky) = guard.as_mut().filter(|s| s.lit.is_none()) else {
+        return false;
+    };
+    if !pressed {
+        return true;
+    }
+    if left {
+        if let Some((at, true)) = looked_at(game) {
+            sky.stars.push(at);
+            if sky.stars.len() == MOST_STARS {
+                ignite(game, sky);
+            }
+        }
+    } else if sky.stars.len() >= 2 {
+        ignite(game, sky);
+    } else {
+        *guard = None;
+    }
+    true
+}
+
+fn aim_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
+    if !*lock(&AIM) {
+        return None;
+    }
+    let ground = hole_ground(game)?;
+    let mut data = [0.0; 16];
+    data[0] = EPOCH.elapsed().as_secs_f32();
+    data[8] = 4.0;
+    Some(SceneEffect {
+        shader: SHADER,
+        data,
+        points: vec![(ground, 0.0)],
+    })
+}
+
+fn sky_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
+    let aimed = looked_at(game);
+    let mut guard = lock(&SKY);
+    let over = guard.as_ref().is_some_and(|s| {
+        s.lit.is_some_and(|l| {
+            l.elapsed().as_secs_f64() > GATHER + path_length(&s.stars) / RUN + LINGER
+        })
+    });
+    if over || game.player.is_none() {
+        *guard = None;
+    }
+    let sky = guard.as_ref()?;
+    let mut points: Vec<(glam::DVec3, f32)> = sky.stars.iter().map(|s| (*s, 0.0)).collect();
+    // While drawing, a thread follows the crosshair.
+    let drawing = sky.lit.is_none();
+    if drawing && let Some((at, true)) = aimed {
+        points.push((at, 0.0));
+    }
+    let mut data = [0.0; 16];
+    data[0] = EPOCH.elapsed().as_secs_f32();
+    data[1] = sky.lit.map_or(-1.0, |l| l.elapsed().as_secs_f32());
+    data[2] = points.len() as f32;
+    data[3] = sky.stars.len() as f32;
+    data[8] = 3.0;
+    Some(SceneEffect {
+        shader: SHADER,
+        data,
+        points,
+    })
+}
+
+/// The trench under the lines: every block within reach, by how far the fire
+/// has to run to get there.
+fn burn(stars: &[[f64; 3]]) -> Burn {
+    let stars: Vec<glam::DVec3> = stars.iter().map(|&s| s.into()).collect();
+    let mut cells = std::collections::HashMap::new();
+    let mut marks = vec![(0.0, stars[0].to_array())];
+    let mut run = 0.0;
+    for pair in stars.windows(2) {
+        let length = pair[0].distance(pair[1]);
+        let steps = (length / 0.8).ceil().max(1.0) as u32;
+        for step in 0..=steps {
+            let t = f64::from(step) / f64::from(steps);
+            let at = pair[0].lerp(pair[1], t);
+            let [x, y, z] = at.to_array().map(|v| v.floor() as i32);
+            for dx in -4i32..=4 {
+                for dy in -8i32..=4 {
+                    for dz in -4i32..=4 {
+                        let wide = f64::from(dx * dx + dz * dz).sqrt();
+                        // Narrowing as it goes down.
+                        let reach = 3.2 + f64::from(dy.min(0)) * 0.3;
+                        let inside = wide <= reach && dy >= -7;
+                        let skin = !inside && wide <= reach + 1.2 && dy <= 0;
+                        if inside || skin {
+                            let cell = cells
+                                .entry([x + dx, y + dy, z + dz])
+                                .or_insert((run + length * t, skin));
+                            cell.1 &= skin;
+                        }
+                    }
+                }
+            }
+        }
+        run += length;
+        marks.push((run, pair[1].to_array()));
+    }
+    let mut cells: Vec<_> = cells.into_iter().map(|(at, (d, c))| (d, at, c)).collect();
+    cells.sort_by(|a, b| b.0.total_cmp(&a.0));
+    marks.reverse();
+    Burn {
+        cells,
+        stars: marks,
+        ticks: 0,
+    }
+}
+
+fn burn_tick(game: &mut Game<'_>) {
+    let fresh = std::mem::take(&mut *lock(&BURNS));
+    let mut burning = lock(&BURNING);
+    if let Some(stars) = fresh.last() {
+        *burning = Some(burn(stars));
+    }
+    let Some(job) = burning.as_mut() else {
+        return;
+    };
+    job.ticks += 1;
+    // How far the fire has run.
+    let front = (job.ticks as f64 / 20.0 - GATHER) * RUN;
+    while job.stars.last().is_some_and(|s| s.0 <= front) {
+        let Some((_, [x, y, z])) = job.stars.pop() else {
+            break;
+        };
+        let source = super::explosion::ExplosionSource::default();
+        if let Err(error) = game.explode([x, y + 1.0, z], 5.0, source) {
+            log::warn!("Starwyrm: a star failed: {error}");
+        }
+    }
+    let registry = &game.pack.assets.registry;
+    let states = ["minecraft:air", "minecraft:magma_block", "minecraft:blackstone"]
+        .map(|name| registry.default_state(name));
+    let [Some(air), Some(magma), Some(stone)] = states else {
+        return;
+    };
+    let grief = game.ui.rules.bool("mob_griefing");
+    let mut changed = 0;
+    while changed < PER_TICK && job.cells.last().is_some_and(|c| c.0 <= front) {
+        let Some((_, at, charred)) = job.cells.pop() else {
+            break;
+        };
+        let [x, y, z] = at;
+        let old = game.world.block(x, y, z);
+        if !grief || game.world.is_air(old) {
+            continue;
+        }
+        let lasting = game.pack.assets.registry.state(old).is_some_and(|s| {
+            ["bedrock", "barrier", "obsidian", "portal", "command_block", "reinforced"]
+                .iter()
+                .any(|n| s.name.contains(n))
+        });
+        if lasting {
+            continue;
+        }
+        let new = if !charred {
+            air
+        } else if (x * 31 + y * 17 + z * 13).rem_euclid(3) == 0 {
+            magma
+        } else {
+            stone
+        };
+        if game.place_state(at, new, !charred, true).is_ok() {
+            changed += 1;
+        }
+    }
+    if job.cells.is_empty() && job.stars.is_empty() {
+        *burning = None;
+    }
 }
 
 fn menu_effect(game: &mut Game<'_>, batch: &mut HudBatch) -> Option<SceneEffect> {
@@ -658,10 +933,13 @@ fn hole_tick(game: &mut Game<'_>) {
 pub(super) fn frame(game: &mut Game<'_>, batch: &mut HudBatch) {
     if game.player.is_none() {
         *lock(&MENU) = None;
+        *lock(&AIM) = false;
     }
     let wyrm = wyrm_effect(game);
     let hole = hole_effect(game);
-    let effect = menu_effect(game, batch).or(wyrm).or(hole);
+    let aim = aim_effect(game);
+    let sky = sky_effect(game);
+    let effect = menu_effect(game, batch).or(aim).or(sky).or(wyrm).or(hole);
     if let Some(renderer) = &mut game.renderer {
         renderer.set_scene_effect(effect);
     }
@@ -874,7 +1152,7 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
         let line = smoothstep(0.47, 0.5, max(f.x, f.y));
         colour -= vec3<f32>(0.16, 0.14, 0.08) * line * exp(-length(at.xz) * 0.09);
     }
-    for (var i = 0; i < 2; i++) {
+    for (var i = 0; i < 3; i++) {
         let c = normalize(fx.points[i].xyz);
         let side = normalize(cross(c, vec3<f32>(0.0, 1.0, 0.0)));
         let up = cross(side, c);
@@ -895,6 +1173,19 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
             let d = serpent(q, age);
             orb = mix(orb, nebula(0.45 + q.x * 0.4 + age * 0.05) * 1.2, 1.0 - smoothstep(0.0, 0.025, d));
             orb += nebula(0.5) * exp(-max(d, 0.0) * 14.0) * 0.35;
+        } else if (i == 2) {
+            orb = vec3<f32>(0.01, 0.02, 0.09) + nebula(0.6) * noise(vec3<f32>(q * 3.0, age * 0.3)) * 0.12;
+            var stars = array<vec2<f32>, 5>(vec2<f32>(-0.65, -0.2), vec2<f32>(-0.25, 0.4), vec2<f32>(0.1, -0.1), vec2<f32>(0.42, 0.3), vec2<f32>(0.66, -0.3));
+            for (var k = 0; k < 5; k++) {
+                if (k < 4) {
+                    let ab = stars[k + 1] - stars[k];
+                    let h = clamp(dot(q - stars[k], ab) / dot(ab, ab), 0.0, 1.0);
+                    orb += vec3<f32>(0.4, 0.8, 1.0) * exp(-length(q - stars[k] - ab * h) * 45.0);
+                }
+                let at = q - stars[k];
+                orb += vec3<f32>(1.0, 0.95, 0.8) * (exp(-length(at) * 20.0) + 0.5 * exp(-abs(at.x * at.y) * 900.0 - length(at) * 8.0))
+                    * (0.8 + 0.3 * sin(age * 4.0 + f32(k)));
+            }
         } else {
             orb = vec3<f32>(0.03, 0.0, 0.05);
             let tilted = vec2<f32>(q.x, q.y * 4.0 + q.x * 0.9);
@@ -916,6 +1207,135 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     let ring = 1.0 - smoothstep(0.0, 0.002, abs(length(centre) - 0.012) - 0.0015);
     colour = mix(colour, vec3<f32>(0.1, 0.05, 0.2), ring);
     return vec4<f32>(colour * cover, cover);
+}
+
+// --- aiming the singularity ---
+fn aim_marker(dir: vec3<f32>, surface: f32) -> vec4<f32> {
+    let t = fx.data[0].x;
+    let ground = fx.points[0].xyz;
+    let c = ground + vec3<f32>(0.0, 11.0, 0.0);
+    let violet = vec3<f32>(0.65, 0.35, 1.0);
+    var light = vec3<f32>(0.0);
+    if (surface < 9000.0) {
+        let p = dir * surface;
+        let r = distance(p.xz, ground.xz);
+        let angle = atan2(p.z - ground.z, p.x - ground.x);
+        // The reach of its pull, turning.
+        let outer = exp(-abs(r - 16.0) * 2.5) * step(0.35, fract(angle * 3.82 - t * 0.6));
+        let inner = exp(-abs(r - 4.0 - sin(t * 3.0)) * 3.0);
+        light += violet * (outer + inner) * 1.4 * step(abs(p.y - ground.y), 12.0);
+    }
+    // Where it will hang, seen through everything.
+    let along = dot(c, dir);
+    if (along > 0.0) {
+        let miss = length(dir * along - c);
+        light += violet * (exp(-abs(miss - 2.3) * 5.0) + 0.3 * exp(-miss * miss * 0.3));
+    }
+    light += violet * exp(-pass_distance(dir, ground, c) * 7.0) * (0.35 + 0.3 * sin(t * 8.0));
+    return vec4<f32>(light, 0.0);
+}
+
+// --- the constellation ---
+fn twinkle(pos: vec4<f32>, at: vec3<f32>, size: f32) -> f32 {
+    let along = dot(at, normalize(at));
+    let dir = normalize(unproject(pos.xy / fx.screen.xy, 0.5));
+    let t = dot(at, dir);
+    if (t <= 0.0 || along <= 0.0) { return 0.0; }
+    let miss = length(dir * t - at) / max(size, 0.01);
+    let core = exp(-miss * miss * 4.0);
+    // Four points, in screen space.
+    let side = normalize(cross(at, vec3<f32>(0.0, 1.0, 0.0)));
+    let up = normalize(cross(side, at));
+    let rel = dir * t - at;
+    let q = vec2<f32>(dot(rel, side), dot(rel, up)) / max(size, 0.01);
+    let spikes = exp(-abs(q.x) * 14.0 - abs(q.y) * 0.9) + exp(-abs(q.y) * 14.0 - abs(q.x) * 0.9);
+    return core * 2.0 + spikes;
+}
+fn constellation(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
+    let t = fx.data[0].x;
+    let lit = fx.data[0].y;
+    let count = i32(fx.data[0].z);
+    let pinned = i32(fx.data[0].w);
+    let burning = lit >= 0.0;
+    var light = vec3<f32>(0.0);
+    var dim = 0.45;
+    if (burning) { dim = 0.6 * smoothstep(0.0, 0.8, lit); }
+    if (surface > 9000.0) {
+        light += vec3<f32>(step(0.995, hash(floor(dir * 130.0)))) * 0.8;
+    }
+    let lift = vec3<f32>(0.0, 6.0, 0.0);
+    let heat = clamp(lit / 1.2, 0.0, 1.0);
+    let front = (lit - 1.2) * 30.0;
+    var run = 0.0;
+    let p = dir * min(surface, 9000.0);
+    for (var i = 0; i < count; i++) {
+        let ground = fx.points[i].xyz;
+        let star = ground + lift;
+        if (i < pinned) {
+            let pop = 1.0 + 0.25 * sin(t * 5.0 + f32(i) * 2.0) + heat * 0.8;
+            light += vec3<f32>(1.0, 0.93, 0.75) * twinkle(pos, star, 0.55 * pop);
+            let stem = pass_distance(dir, ground, star);
+            if (length(ground) < surface + 8.0) { light += vec3<f32>(0.35, 0.6, 1.0) * exp(-stem * 22.0) * 0.6; }
+        }
+        if (i + 1 >= count) { continue; }
+        let next = fx.points[i + 1].xyz;
+        let length_ = distance(ground, next);
+        let pending = i + 1 >= pinned;
+        // The thread between the stars, with light running along it.
+        let ab = next - ground;
+        let along = dot(ab, dir);
+        let k = clamp((dot(star, dir) * along - dot(star, ab)) / max(dot(ab, ab) - along * along, 0.0001), 0.0, 1.0);
+        let near = star + ab * k;
+        let off = length(near - dir * max(dot(near, dir), 0.0));
+        var thread = exp(-off * 14.0) + 0.25 * exp(-off * 2.5) * heat;
+        thread *= 0.7 + 0.5 * pow(0.5 + 0.5 * sin(k * length_ * 1.5 - t * 9.0), 4.0);
+        if (pending) { thread *= 0.35 * step(0.5, fract(k * length_ * 0.8 - t * 2.0)); }
+        light += mix(vec3<f32>(0.35, 0.75, 1.0), vec3<f32>(1.0, 0.85, 0.5), heat) * thread;
+        // Its shadow on the land.
+        let flat = next.xz - ground.xz;
+        let gk = clamp(dot(p.xz - ground.xz, flat) / max(dot(flat, flat), 0.0001), 0.0, 1.0);
+        let gd = length(p.xz - ground.xz - flat * gk);
+        let level = mix(ground.y, next.y, gk);
+        let touching = surface < 9000.0 && abs(p.y - level) < 9.0;
+        let passed = front - (run + length_ * gk);
+        if (touching) {
+            light += vec3<f32>(0.3, 0.55, 1.0) * exp(-gd * 4.0) * 0.5 * f32(!pending);
+            if (burning && passed > 0.0) {
+                let since = passed / 30.0;
+                let flow = noise(vec3<f32>(p.xz * 1.3, t * 2.0));
+                light += vec3<f32>(1.0, 0.42, 0.06) * exp(-gd * 0.7) * (0.3 + pow(flow, 3.0) * 2.5) * exp(-since * 0.5);
+            }
+        }
+        // The curtain of fire: a standing sheet over the line.
+        if (burning && !pending) {
+            let n = vec3<f32>(-flat.y, 0.0, flat.x) / max(length(flat), 0.001);
+            let facing = dot(dir, n);
+            if (abs(facing) > 0.02) {
+                let hit = dot(ground, n) / facing;
+                if (hit > 0.0 && hit < surface) {
+                    let q = dir * hit;
+                    let u = dot(q.xz - ground.xz, flat) / dot(flat, flat);
+                    if (u >= 0.0 && u <= 1.0) {
+                        let since = (front - (run + length_ * u)) / 30.0;
+                        let v = q.y - mix(ground.y, next.y, u);
+                        if (since > 0.0 && v > -1.0) {
+                            let ripple = noise(vec3<f32>(u * length_ * 1.6, v * 0.25 - t * 5.0, f32(i)));
+                            let height = 34.0 * exp(-since * 0.9) * (0.5 + ripple);
+                            let body = exp(-v / max(height * 0.35, 0.3)) * exp(-since * 0.8);
+                            var tint = mix(vec3<f32>(1.0, 0.95, 0.75), vec3<f32>(0.35, 0.5, 1.0), clamp(v / 14.0, 0.0, 1.0));
+                            tint = mix(tint, vec3<f32>(0.7, 0.2, 0.9), clamp(since * 0.6, 0.0, 1.0));
+                            light += tint * body * (0.35 + ripple * ripple * 2.0);
+                        }
+                        // The head of the fire.
+                        let head = abs(since * 30.0);
+                        light += vec3<f32>(1.0, 0.95, 0.85) * exp(-head * 0.5) * exp(-max(v, 0.0) * 0.08) * step(0.0, v + 1.0);
+                    }
+                }
+            }
+        }
+        run += length_;
+    }
+    return vec4<f32>(light, dim);
 }
 
 // --- the singularity ---
@@ -1053,6 +1473,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dir = normalize(unproject(uv, 0.5));
     let surface = select(10000.0, length(unproject(uv, max(raw, 0.000001))), raw > 0.0);
     // The menu and the black hole draw on their own.
+    if (fx.data[2].x > 3.5) { return aim_marker(dir, surface); }
+    if (fx.data[2].x > 2.5) { return constellation(pos, dir, surface); }
     if (fx.data[2].x > 1.5) { return hole(pos, dir, surface); }
     if (fx.data[2].x > 0.5) { return menu(pos, dir, surface); }
     let age = fx.data[0].x;
