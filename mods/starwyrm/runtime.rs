@@ -1335,12 +1335,10 @@ fn serpent(q: vec2<f32>, t: f32) -> f32 {
 fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     let age = fx.data[0].x;
     let over = i32(fx.data[2].y);
-    // The white sweeps outwards from the player.
-    let reached = age * 70.0;
-    var cover = smoothstep(0.0, 4.0, reached - surface);
-    if (surface > 9000.0) { cover = smoothstep(0.1, 0.45, age); }
-    // And then everything, however far.
-    cover = max(cover, smoothstep(0.45, 0.7, age));
+    // The menu is an actual white-void scene, not a transparent overlay.
+    // Keep the background opaque from the first frame; the orbs themselves
+    // still ease in below. Returning alpha=0 during the old depth sweep could
+    // make the scene-effect compositor expose its black clear colour.
     var colour = vec3<f32>(0.93, 0.94, 0.97) - vec3<f32>(0.05, 0.04, 0.0) * max(dir.y, 0.0);
     // A faint floor, so there is somewhere to stand.
     if (dir.y < -0.02) {
@@ -1349,14 +1347,14 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
         let line = smoothstep(0.47, 0.5, max(f.x, f.y));
         colour -= vec3<f32>(0.16, 0.14, 0.08) * line * exp(-length(at.xz) * 0.09);
     }
-    for (var i = 0; i < 4; i++) {
+    for (var i = 0; i < 5; i++) {
         let c = normalize(fx.points[i].xyz);
         let side = normalize(cross(c, vec3<f32>(0.0, 1.0, 0.0)));
         let up = cross(side, c);
         let front = dot(dir, c);
         if (front < 0.8) { continue; }
         let size = select(0.13, 0.155, over == i);
-        let pop = smoothstep(0.2, 0.6, age);
+        let pop = smoothstep(0.0, 0.45, age);
         let q = vec2<f32>(dot(dir, side), dot(dir, up)) / front / (size * max(pop, 0.001));
         let r = length(q);
         // Its shadow on the white.
@@ -1414,7 +1412,7 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     let centre = (pos.xy - fx.screen.xy * 0.5) / fx.screen.y;
     let ring = 1.0 - smoothstep(0.0, 0.002, abs(length(centre) - 0.012) - 0.0015);
     colour = mix(colour, vec3<f32>(0.1, 0.05, 0.2), ring);
-    return vec4<f32>(colour * cover, cover);
+    return vec4<f32>(colour, 1.0);
 }
 
 // --- aiming the singularity ---
