@@ -396,7 +396,7 @@ const ABILITIES: [(&str, &str); 5] = [
     ("Singularity", "A black hole that eats the land"),
     ("Constellation", "Draw with stars, then set them alight"),
     ("Moonfall", "Bring down the moon. Stand well back"),
-    ("WORLDBREAKER", "Call a tectonic godfall. Cataclysmic radius"),
+    ("WORLDBREAKER", "A titan's hand tears the sky open and punches a vast crater"),
 ];
 
 /// Seconds a black hole feeds before it collapses, and the collapse.
@@ -687,14 +687,19 @@ fn placing_click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
 fn aim_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
     let what = (*lock(&AIM))?;
     let moon = what == 3;
-    let ground = aimed_ground(game, if moon { MOON_AWAY } else { 26.0 })?;
+    let worldbreaker = what == 4;
+    // Keep the preview on the exact same range as the eventual placement.
+    let least = if moon { MOON_AWAY } else if worldbreaker { 105.0 } else { 26.0 };
+    let ground = aimed_ground(game, least)?;
     let mut data = [0.0; 16];
     data[0] = EPOCH.elapsed().as_secs_f32();
     data[8] = 4.0;
-    // How far its harm reaches, and the size and height of the ghost.
-    data[1] = if moon { MOON_CRATER.0 as f32 } else { 16.0 };
-    data[2] = if moon { 36.0 } else { 2.3 };
-    data[3] = if moon { 30.0 } else { 11.0 };
+    // Reach, ghost radius and height. Worldbreaker previews its sky-rift above
+    // the selected impact point and the full crater footprint.
+    data[1] = if moon { MOON_CRATER.0 as f32 } else if worldbreaker { WORLD_CRATER.0 as f32 } else { 16.0 };
+    data[2] = if moon { 36.0 } else if worldbreaker { 14.0 } else { 2.3 };
+    data[3] = if moon { 30.0 } else if worldbreaker { 214.0 } else { 11.0 };
+    data[4] = if worldbreaker { 1.0 } else { 0.0 };
     Some(SceneEffect {
         shader: SHADER,
         data,
@@ -735,7 +740,7 @@ fn drop_worldbreaker(game: &mut Game<'_>) {
         detonated: false,
     });
     game.send_overlay_message(Text::literal(if game.integrated.is_some() {
-        "WORLDBREAKER: the heavens are splitting. Brace for impact."
+        "WORLDBREAKER: the sky is splitting. A colossal fist is coming through."
     } else {
         "WORLDBREAKER: colossal visual impact (world damage requires integrated server)"
     }));
@@ -1415,31 +1420,49 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     return vec4<f32>(colour, 1.0);
 }
 
-// --- aiming the singularity ---
+// --- ability aiming ---
+// A shared ground marker; Worldbreaker gets a broad footprint and a sky-rift ghost.
 fn aim_marker(dir: vec3<f32>, surface: f32) -> vec4<f32> {
     let t = fx.data[0].x;
     let ground = fx.points[0].xyz;
     let reach = fx.data[0].y;
     let ghost = fx.data[0].z;
     let c = ground + vec3<f32>(0.0, fx.data[0].w, 0.0);
+    let worldbreaker = fx.data[1].x > 0.5;
     let violet = vec3<f32>(0.65, 0.35, 1.0);
+    let rift_blue = vec3<f32>(0.25, 0.78, 1.0);
+    let colour = select(violet, rift_blue, worldbreaker);
     var light = vec3<f32>(0.0);
     if (surface < 9000.0) {
         let p = dir * surface;
         let r = distance(p.xz, ground.xz);
         let angle = atan2(p.z - ground.z, p.x - ground.x);
-        // The reach of its pull, turning.
-        let outer = exp(-abs(r - reach) * 1.5) * step(0.35, fract(angle * reach * 0.24 - t * 0.6));
-        let inner = exp(-abs(r - 4.0 - sin(t * 3.0)) * 3.0);
-        light += violet * (outer + inner) * 1.4 * step(abs(p.y - ground.y), max(reach * 0.75, 12.0));
+        if (worldbreaker) {
+            let outer = exp(-abs(r - reach) * 0.32);
+            let spokes = pow(max(0.0, cos(angle * 18.0 - t * 1.2)), 22.0);
+            let inner = exp(-abs(r - 8.0 - sin(t * 3.0) * 1.5) * 1.4);
+            light += rift_blue * (outer * (0.35 + spokes) + inner) * 1.6
+                * step(abs(p.y - ground.y), max(reach * 0.75, 16.0));
+        } else {
+            // The reach of the singularity, turning.
+            let outer = exp(-abs(r - reach) * 1.5) * step(0.35, fract(angle * reach * 0.24 - t * 0.6));
+            let inner = exp(-abs(r - 4.0 - sin(t * 3.0)) * 3.0);
+            light += violet * (outer + inner) * 1.4 * step(abs(p.y - ground.y), max(reach * 0.75, 12.0));
+        }
     }
-    // Where it will hang, seen through everything.
+    // Where the effect will hang, seen through the world.
     let along = dot(c, dir);
     if (along > 0.0) {
         let miss = length(dir * along - c);
-        light += violet * (exp(-abs(miss - ghost) * 3.0) + 0.3 * exp(-miss * miss * 0.3 / (ghost * 0.4)));
+        if (worldbreaker) {
+            let portal = exp(-abs(miss - ghost) * 1.25);
+            let centre = exp(-miss * miss / max(ghost * ghost * 0.22, 0.01));
+            light += rift_blue * (portal + centre * 0.28) * 1.6;
+        } else {
+            light += violet * (exp(-abs(miss - ghost) * 3.0) + 0.3 * exp(-miss * miss * 0.3 / (ghost * 0.4)));
+        }
     }
-    light += violet * exp(-pass_distance(dir, ground, c) * 7.0) * (0.35 + 0.3 * sin(t * 8.0));
+    light += colour * exp(-pass_distance(dir, ground, c) * 7.0) * (0.35 + 0.3 * sin(t * 8.0));
     return vec4<f32>(light, 0.0);
 }
 
@@ -1897,136 +1920,233 @@ fn hole(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     return vec4<f32>(light, clamp(dim, 0.0, 1.0));
 }
 
-// --- WORLDBREAKER: the sky is eclipsed, then the world is struck ---
+// --- WORLDBREAKER: a titan's hand tears through the sky and strikes the land ---
+fn hand_segment(hit: ptr<function, Hit>, d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) {
+    let t = hit_capsule(d, a, b, r);
+    if (t > 0.0 && t < (*hit).t) {
+        let p = d * t;
+        let ab = b - a;
+        let k = clamp(dot(p - a, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
+        *hit = Hit(t, normalize(p - a - ab * k + vec3<f32>(0.0001, 0.0001, 0.0001)), 0.0);
+    }
+}
+
+// A depth-tested, camera-relative hand made from overlapping stone capsules.
+// It emerges from the portal, spreads its fingers, then closes into a fist.
+fn skybreaker_hand(dir: vec3<f32>, impact_at: vec3<f32>, age: f32, impact_time: f32, surface: f32) -> Hit {
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    let horizontal = vec3<f32>(impact_at.x, 0.0, impact_at.z);
+    let front = normalize(-horizontal + vec3<f32>(0.001, 0.0, 0.0));
+    let side = normalize(cross(front, up) + vec3<f32>(0.001, 0.0, 0.0));
+    let fall = smoothstep(0.7, impact_time, age);
+    let after = max(age - impact_time, 0.0);
+    let bounce = 2.2 * exp(-after * 1.45) * sin(after * 17.0);
+    let centre = impact_at + up * (mix(170.0, 6.5, fall) + bounce);
+    let curl = smoothstep(0.9, 3.85, age);
+    let spread = 1.0 + 0.38 * (1.0 - curl);
+    let portal_top = impact_at + up * 218.0;
+
+    var hit = Hit(surface, vec3<f32>(0.0), 0.0);
+
+    // Long forearm reaching all the way back into the rift, with a broad wrist.
+    hand_segment(&hit, dir, centre + up * 5.0, portal_top, 5.3);
+    hand_segment(&hit, dir, centre + up * 5.0, centre + up * 27.0, 7.4);
+    hand_segment(&hit, dir, centre + up * 22.0, portal_top, 5.8);
+
+    // Palm and the raised ridge of four knuckles.
+    hand_segment(&hit, dir,
+        centre - side * 6.5 + up * 3.4 + front * 0.4,
+        centre + side * 6.5 + up * 3.4 + front * 0.4, 4.8);
+    hand_segment(&hit, dir,
+        centre - side * 5.6 + up * 4.8 + front * 2.6,
+        centre + side * 5.6 + up * 4.8 + front * 2.6, 3.3);
+    hand_segment(&hit, dir,
+        centre - side * 5.5 + up * 17.0,
+        centre + side * 5.5 + up * 17.0, 1.25);
+
+    // Four fingers: first extended toward the ground, then visibly curling shut.
+    for (var i = 0; i < 4; i++) {
+        let x = (f32(i) - 1.5) * 3.1;
+        let base = centre + side * (x * spread) + up * 3.8 + front * 2.4;
+        let joint = centre + side * (x * spread * 1.02)
+            + up * mix(-1.8, 1.2, curl) + front * 5.7;
+        let tip = centre + side * (x * spread * 0.91)
+            + up * mix(-6.5, 1.7, curl) + front * mix(7.4, 3.8, curl);
+        hand_segment(&hit, dir, base, joint, 2.45);
+        hand_segment(&hit, dir, joint, tip, 2.15);
+    }
+
+    // The thumb folds across the four fingers to make the final impact a fist.
+    let thumb_base = centre + side * 6.0 + up * 4.2 + front * 1.2;
+    let thumb_joint = centre + side * mix(7.0, 5.8, curl)
+        + up * mix(0.4, 1.7, curl) + front * 5.0;
+    let thumb_tip = centre + side * mix(6.0, 3.2, curl)
+        + up * mix(-1.8, 1.8, curl) + front * mix(6.5, 5.3, curl);
+    hand_segment(&hit, dir, thumb_base, thumb_joint, 2.8);
+    hand_segment(&hit, dir, thumb_joint, thumb_tip, 2.65);
+
+    return hit;
+}
+
 fn worldbreaker(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     let age = fx.data[0].x;
+    let impact_time = fx.data[0].y;
     let impact_at = fx.points[0].xyz;
     let charge = smoothstep(0.0, 3.8, age);
-    let impact = max(age - 4.6, 0.0);
-    let post = step(4.6, age);
+    let after = max(age - impact_time, 0.0);
+    let landed = step(impact_time, age);
     let fade = 1.0 - smoothstep(10.0, 13.5, age);
     let sky = surface > 9000.0;
     let p = dir * min(surface, 9000.0);
     let radial = distance(p.xz, impact_at.xz);
-    let to_impact = normalize(impact_at - vec3<f32>(0.0, 0.0, 0.0));
     let along = dot(impact_at, dir);
     let miss = length(dir * max(along, 0.0) - impact_at);
 
     var light = vec3<f32>(0.0);
     var dim = 0.0;
 
-    // A vast black corona grows across the sky, with a molten-gold perimeter.
-    if (sky) {
-        let eclipse = smoothstep(-0.15, 0.35, charge) * (1.0 - post * 0.85);
-        let horizon = pow(max(1.0 - abs(dir.y), 0.0), 2.0);
-        let starfield = step(0.992, hash(floor(dir * 190.0)));
-        let cloud = fbm(vec3<f32>(dir.xz * 7.0 + vec2<f32>(age * 0.08, 0.0), age * 0.12));
-        let corona = exp(-abs(dir.y - 0.18 - cloud * 0.08) * 13.0);
-        light += vec3<f32>(0.02, 0.005, 0.035) * eclipse;
-        light += vec3<f32>(1.0, 0.27, 0.035) * corona * charge * 1.7;
-        light += vec3<f32>(0.45, 0.08, 0.9) * pow(max(cloud, 0.0), 4.0) * charge;
-        light += vec3<f32>(starfield) * (1.0 - charge * 0.9);
-        dim = max(dim, eclipse * (0.82 + horizon * 0.12));
-    } else {
-        // Ground shadow and the warning sigil expanding under the target.
-        let shadow = (1.0 - smoothstep(12.0, 155.0, radial)) * charge * (1.0 - post);
-        dim = max(dim, shadow * 0.62);
-        let rune = exp(-abs(radial - (18.0 + charge * 92.0)) * 0.22);
-        let inner = exp(-abs(radial - (8.0 + sin(age * 5.0) * 1.2)) * 1.4);
+    // A wide shadow rolls across the ground while the sky begins to fracture.
+    if (!sky) {
+        let shadow = (1.0 - smoothstep(14.0, 155.0, radial)) * charge * (1.0 - landed * 0.38);
+        let rune = exp(-abs(radial - (22.0 + charge * 78.0)) * 0.2);
+        let inner = exp(-abs(radial - (8.0 + sin(age * 4.0) * 1.2)) * 1.25);
         let angle = atan2(p.z - impact_at.z, p.x - impact_at.x);
-        let spokes = pow(max(0.0, cos(angle * 16.0 + age * 1.8)), 24.0);
-        light += vec3<f32>(0.5, 0.08, 1.0) * (rune * spokes + inner) * charge * 1.8;
-        light += vec3<f32>(0.08, 0.01, 0.12) * shadow;
+        let spokes = pow(max(0.0, cos(angle * 18.0 + age * 1.4)), 22.0);
+        light += vec3<f32>(0.22, 0.54, 1.0) * (rune * (0.25 + spokes) + inner) * charge * 1.8
+            * step(abs(p.y - impact_at.y), 7.0);
+        light += vec3<f32>(0.035, 0.008, 0.085) * shadow;
+        dim = max(dim, shadow * 0.46);
     }
 
-    // The descending core: a black sphere wrapped in layered, rotating plasma.
-    if (age < 4.6 && along > 0.0) {
-        let fall = smoothstep(0.0, 4.6, age);
-        let centre = impact_at + vec3<f32>(0.0, 175.0 * (1.0 - fall), 0.0);
-        let t = dot(centre, dir);
-        let d = length(dir * max(t, 0.0) - centre);
-        if (t > 0.0 && t < surface + 30.0) {
-            let n = normalize(dir * t - centre);
-            let swirl = fbm(n * 8.0 + vec3<f32>(0.0, age * 1.8, 0.0));
-            let shell = exp(-abs(d - (10.0 + swirl * 4.0)) * 0.45);
-            let ring = exp(-abs(d - 18.0 - sin(age * 4.0 + atan2(n.z, n.x) * 5.0) * 2.0) * 0.8);
-            light += vec3<f32>(1.0, 0.19, 0.025) * shell * 3.0;
-            light += vec3<f32>(0.55, 0.12, 1.0) * ring * 2.2;
-            light += vec3<f32>(1.0, 0.75, 0.3) * exp(-d * 0.12) * 0.7;
-        }
-    }
-
-    // Detonation: white-hot centre, several expanding shock fronts and radial
-    // filaments. Their irregularity comes from layered world-space noise.
-    if (post > 0.5) {
-        let wave_a = impact * 72.0;
-        let wave_b = impact * 49.0;
-        let wave_c = impact * 29.0;
-        let noise_r = fbm((p - impact_at) * 0.055);
-        let jagged = noise_r * 7.0;
-        let ring_a = exp(-abs(radial - wave_a - jagged) * 0.16);
-        let ring_b = exp(-abs(radial - wave_b + jagged * 0.7) * 0.22);
-        let ring_c = exp(-abs(radial - wave_c) * 0.3);
-        let cracks = pow(max(1.0 - abs(noise((p - impact_at) * 0.12) * 2.0 - 1.0), 0.0), 7.0);
-        let spokes = pow(max(0.0, cos(atan2(p.z - impact_at.z, p.x - impact_at.x) * 11.0
-            + noise_r * 5.0)), 18.0);
-        if (!sky) {
-            light += vec3<f32>(1.0, 0.23, 0.015) * ring_a * fade * 3.8;
-            light += vec3<f32>(0.55, 0.12, 1.0) * ring_b * fade * 2.5;
-            light += vec3<f32>(0.08, 0.65, 1.0) * ring_c * fade * 1.8;
-            light += vec3<f32>(1.0, 0.18, 0.015) * cracks * spokes
-                * step(radial, wave_a) * fade * 4.0;
-            dim = max(dim, (1.0 - smoothstep(0.0, 190.0, radial)) * fade * 0.9);
-        } else {
-            light += vec3<f32>(1.0, 0.55, 0.16) * exp(-impact * 0.5) * 2.2;
-            light += vec3<f32>(0.6, 0.12, 1.0) * pow(max(noise(dir * 28.0 + vec3<f32>(age)), 0.0), 5.0) * fade;
-        }
-
-        // A towering, turbulent mushroom column, sampled along the view ray.
-        if (along > 0.0 && along < surface + 120.0) {
-            let plume_base = impact_at + vec3<f32>(0.0, 7.0, 0.0);
-            let plume_axis = normalize(vec3<f32>(0.0, 1.0, 0.0));
-            let q = dir * along - plume_base;
-            let height = max(q.y, 0.0);
-            let width = 12.0 + height * 0.34 + impact * 5.0;
-            let lateral = length(q.xz) / max(width, 1.0);
-            let turbulence = fbm(q * 0.035 + vec3<f32>(0.0, -age * 0.5, 0.0));
-            let stem = exp(-lateral * lateral * 2.0) * exp(-max(height - impact * 16.0, 0.0) * 0.012);
-            let cap = exp(-abs(length(q.xz) - (22.0 + impact * 9.0)) * 0.045)
-                * exp(-abs(height - (28.0 + impact * 7.0)) * 0.035);
-            let smoke = (stem * (0.35 + turbulence) + cap * 1.8) * fade;
-            light += mix(vec3<f32>(0.12, 0.035, 0.2), vec3<f32>(0.9, 0.19, 0.025),
-                clamp(turbulence + 0.35, 0.0, 1.0)) * smoke;
-            dim = max(dim, clamp(smoke * 0.55, 0.0, 0.82));
-        }
-
-        // Lightning forks around the blast, plus hundreds of incandescent debris
-        // trails. Hash-based trajectories keep the effect deterministic.
-        if (along > 0.0) {
-            let lightning = pow(max(noise(dir * 43.0 + vec3<f32>(impact * 2.0)), 0.0), 9.0);
-            light += vec3<f32>(0.35, 0.7, 1.0) * lightning * exp(-impact * 0.45) * 5.0;
-            for (var i = 0; i < 84; i++) {
+    // The sky fractures around a huge wound. Branches are fixed in the rift's
+    // angular frame, so they stay aligned with the descending forearm.
+    if (sky) {
+        let portal = impact_at + vec3<f32>(0.0, 218.0, 0.0);
+        let axis = normalize(portal);
+        let right = normalize(cross(axis, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(0.001, 0.0, 0.0));
+        let vertical = normalize(cross(right, axis));
+        let facing = dot(dir, axis);
+        if (facing > 0.001) {
+            let q = vec2<f32>(dot(dir, right), dot(dir, vertical)) / facing;
+            let crack_strength = smoothstep(0.12, 0.7, age) * (1.0 - smoothstep(10.8, 13.2, age));
+            let opening = smoothstep(0.75, 1.7, age) * (1.0 - smoothstep(10.5, 12.5, age));
+            let bend = 0.045 * sin(q.y * 12.0 + age * 0.55)
+                + 0.018 * sin(q.y * 31.0 - age * 1.7)
+                + (noise(vec3<f32>(0.0, q.y * 9.0, age * 0.17)) - 0.5) * 0.025;
+            let ellipse = length(q * vec2<f32>(1.05, 2.25));
+            let mouth = (1.0 - smoothstep(0.56, 0.86, ellipse)) * opening;
+            let rim = exp(-abs(ellipse - 0.71) * 20.0) * opening;
+            let main_crack = exp(-abs(q.x - bend) * 150.0)
+                * (1.0 - smoothstep(0.58, 0.95, abs(q.y)));
+            var branches = 0.0;
+            for (var i = 0; i < 12; i++) {
                 let n = f32(i);
-                let angle = hash(vec3<f32>(n, 2.0, 7.0)) * 6.28318;
-                let speed = 18.0 + hash(vec3<f32>(n, 3.0, 7.0)) * 74.0;
-                let up = 12.0 + hash(vec3<f32>(n, 4.0, 7.0)) * 62.0;
-                let v = vec3<f32>(cos(angle) * speed, up, sin(angle) * speed);
-                let at = impact_at + v * impact - vec3<f32>(0.0, 5.0 * impact * impact, 0.0);
-                let before = at - v * 0.09;
-                if (length(at) < surface + 20.0) {
+                let y = (hash(vec3<f32>(n, 1.0, 2.0)) - 0.5) * 1.25;
+                let side_sign = select(-1.0, 1.0, hash(vec3<f32>(n, 3.0, 4.0)) > 0.5);
+                let reach = 0.12 + hash(vec3<f32>(n, 5.0, 6.0)) * 0.32;
+                let rise = (hash(vec3<f32>(n, 7.0, 8.0)) - 0.5) * 0.28;
+                let x = 0.045 * sin(y * 12.0 + age * 0.55) + 0.018 * sin(y * 31.0 - age * 1.7);
+                let a = vec2<f32>(x, y);
+                let b = vec2<f32>(x + side_sign * reach, y + rise);
+                let ab = b - a;
+                let h = clamp(dot(q - a, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
+                let distance_ = length(q - a - ab * h);
+                branches += exp(-distance_ * 105.0);
+            }
+            let cloud = fbm(vec3<f32>(q * 5.0, age * 0.12));
+            light += vec3<f32>(0.008, 0.002, 0.026) * mouth * 0.9;
+            light += mix(vec3<f32>(0.04, 0.025, 0.12), vec3<f32>(0.18, 0.42, 0.72), cloud)
+                * mouth * 0.38;
+            light += vec3<f32>(0.32, 0.68, 1.0) * (main_crack + branches * 0.12) * crack_strength * 2.2;
+            light += vec3<f32>(0.88, 0.22, 0.08) * (main_crack * 0.4 + branches * 0.05)
+                * crack_strength * (0.5 + 0.5 * sin(age * 9.0));
+            light += vec3<f32>(0.35, 0.75, 1.0) * rim * 1.8;
+            dim = max(dim, mouth * 0.94);
+        }
+        let stars = step(0.993, hash(floor(dir * 170.0)));
+        light += vec3<f32>(stars) * (1.0 - charge * 0.9);
+    }
+
+    // Draw the actual fist and the forearm with the world's depth in front of it.
+    let hand = skybreaker_hand(dir, impact_at, age, impact_time, surface);
+    let hand_alpha = smoothstep(0.35, 0.95, age) * (1.0 - smoothstep(10.0, 13.5, age));
+    if (hand.t < surface && hand_alpha > 0.001) {
+        let hand_p = dir * hand.t;
+        let grain = fbm(hand_p * 0.075 + vec3<f32>(0.0, age * 0.012, 0.0));
+        let fine = noise(hand_p * 0.28);
+        let fissures = pow(max(1.0 - abs(noise((hand_p - impact_at) * 0.19) * 2.0 - 1.0), 0.0), 9.0);
+        let facing_light = max(dot(hand.normal, normalize(vec3<f32>(-0.42, 0.82, -0.36))), 0.0);
+        let rim_light = pow(1.0 - abs(dot(hand.normal, dir)), 2.0);
+        var stone = mix(vec3<f32>(0.018, 0.024, 0.042), vec3<f32>(0.19, 0.23, 0.29),
+            clamp(grain * 0.82 + facing_light * 0.34 + fine * 0.08, 0.0, 1.0));
+        stone *= 0.28 + facing_light * 0.72;
+        stone += vec3<f32>(0.12, 0.42, 0.72) * rim_light * 0.72;
+        stone += vec3<f32>(1.0, 0.22, 0.035) * fissures * (0.35 + 0.65 * charge);
+        stone += vec3<f32>(0.18, 0.76, 1.0) * pow(fine, 8.0) * 0.45;
+        light = light * (1.0 - hand_alpha) + stone * hand_alpha;
+        dim = max(dim, hand_alpha);
+    }
+
+    // Ground shock fronts, molten fractures and a towering dust-and-ember plume.
+    if (landed > 0.5) {
+        let wave_a = after * 78.0;
+        let wave_b = after * 52.0;
+        let wave_c = after * 29.0;
+        let noise_r = fbm((p - impact_at) * 0.052);
+        let jagged = noise_r * 8.0;
+        let ring_a = exp(-abs(radial - wave_a - jagged) * 0.17);
+        let ring_b = exp(-abs(radial - wave_b + jagged * 0.6) * 0.24);
+        let ring_c = exp(-abs(radial - wave_c) * 0.32);
+        let cracks = pow(max(1.0 - abs(noise((p - impact_at) * 0.14) * 2.0 - 1.0), 0.0), 8.0);
+        if (!sky) {
+            light += vec3<f32>(1.0, 0.24, 0.025) * ring_a * fade * 3.5;
+            light += vec3<f32>(0.18, 0.68, 1.0) * ring_b * fade * 2.1;
+            light += vec3<f32>(0.65, 0.12, 1.0) * ring_c * fade * 1.25;
+            light += vec3<f32>(1.0, 0.19, 0.015) * cracks
+                * step(radial, wave_a) * fade * 3.0;
+            dim = max(dim, (1.0 - smoothstep(0.0, 145.0, radial)) * fade * 0.72);
+
+            let q = p - impact_at;
+            let height = max(q.y, 0.0);
+            let plume_width = 16.0 + height * 0.22 + after * 3.0;
+            let lateral = length(q.xz) / max(plume_width, 1.0);
+            let turbulence = fbm(q * 0.042 + vec3<f32>(0.0, -age * 0.42, 0.0));
+            let stem = exp(-lateral * lateral * 1.8) * exp(-max(height - after * 18.0, 0.0) * 0.018);
+            let cap = exp(-abs(length(q.xz) - (27.0 + after * 8.0)) * 0.035)
+                * exp(-abs(height - (32.0 + after * 6.0)) * 0.027);
+            let dust = (stem * (0.25 + turbulence) + cap * 1.35) * fade;
+            light += mix(vec3<f32>(0.11, 0.055, 0.13), vec3<f32>(0.82, 0.2, 0.045),
+                clamp(turbulence + 0.32, 0.0, 1.0)) * dust;
+            dim = max(dim, clamp(dust * 0.42, 0.0, 0.72));
+        } else {
+            light += vec3<f32>(0.5, 0.74, 1.0) * exp(-after * 0.5) * 1.1;
+        }
+
+        // Incandescent blocks arc out of the crater as the shock front expands.
+        if (after > 0.04 && after < 8.5) {
+            for (var i = 0; i < 36; i++) {
+                let n = f32(i);
+                let angle = hash(vec3<f32>(n, 12.0, 4.0)) * 6.28318;
+                let speed = 16.0 + hash(vec3<f32>(n, 13.0, 4.0)) * 66.0;
+                let lift = 14.0 + hash(vec3<f32>(n, 14.0, 4.0)) * 55.0;
+                let velocity = vec3<f32>(cos(angle) * speed, lift, sin(angle) * speed);
+                let at = impact_at + velocity * after - vec3<f32>(0.0, 4.8 * after * after, 0.0);
+                let before = at - velocity * 0.08;
+                if (length(at) < surface + 22.0) {
                     let d = pass_distance(dir, before, at);
-                    let ember = exp(-d * 1.5) * (1.0 - smoothstep(3.0, 10.0, impact));
-                    light += mix(vec3<f32>(1.0, 0.68, 0.2), vec3<f32>(0.4, 0.7, 1.0),
-                        hash(vec3<f32>(n, 8.0, 7.0))) * ember * fade * 1.7;
+                    let ember = exp(-d * 1.45) * exp(-after * 0.42);
+                    light += mix(vec3<f32>(1.0, 0.52, 0.12), vec3<f32>(0.25, 0.72, 1.0),
+                        hash(vec3<f32>(n, 15.0, 4.0))) * ember * fade * 2.0;
                 }
             }
         }
-        // The central flash lingers as a brilliant, lens-like afterimage.
+
+        // The impact's white-hot afterimage fades quickly, leaving the crater lit.
         if (along > 0.0) {
-            light += vec3<f32>(1.0, 0.9, 0.72) * exp(-impact * 2.2)
-                * 7.0 / (1.0 + miss * miss * 0.002);
+            light += vec3<f32>(1.0, 0.91, 0.76) * exp(-after * 2.1)
+                * 6.0 / (1.0 + miss * miss * 0.003);
         }
-        light += vec3<f32>(1.0, 0.94, 0.82) * exp(-impact * 7.0) * 2.0;
+        light += vec3<f32>(1.0, 0.93, 0.85) * exp(-after * 6.0) * 1.6;
     }
 
     return vec4<f32>(light, clamp(dim, 0.0, 1.0));
