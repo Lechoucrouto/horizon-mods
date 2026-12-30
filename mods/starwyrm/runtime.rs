@@ -248,7 +248,6 @@ pub(super) fn server_tick(game: &mut Game<'_>) {
     hole_tick(game);
     burn_tick(game);
     moon_tick(game);
-    eclipse_tick(game);
     let blasts = std::mem::take(&mut *BLASTS.lock().unwrap_or_else(|e| e.into_inner()));
     for [x, y, z] in blasts {
         let source = super::explosion::ExplosionSource::default();
@@ -264,23 +263,14 @@ pub(super) fn server_tick(game: &mut Game<'_>) {
         return;
     }
     let registry = &game.pack.assets.registry;
-    let states = [
-        "minecraft:air",
-        "minecraft:blackstone",
-        "minecraft:magma_block",
-        "minecraft:lava",
-    ]
-    .map(|name| registry.default_state(name));
+    let states = ["minecraft:air", "minecraft:blackstone", "minecraft:magma_block", "minecraft:lava"]
+        .map(|name| registry.default_state(name));
     let [Some(air), Some(stone), Some(magma), Some(lava)] = states else {
         left.clear();
         return;
     };
     // A bigger crater is dug faster, so it keeps up with its shockwave.
-    let budget = if left.len() > 100_000 {
-        PER_TICK * 2
-    } else {
-        PER_TICK
-    };
+    let budget = if left.len() > 100_000 { PER_TICK * 2 } else { PER_TICK };
     let mut changed = 0;
     while changed < budget {
         let Some(cell) = left.pop() else {
@@ -292,16 +282,9 @@ pub(super) fn server_tick(game: &mut Game<'_>) {
             continue;
         }
         let lasting = game.pack.assets.registry.state(old).is_some_and(|s| {
-            [
-                "bedrock",
-                "barrier",
-                "obsidian",
-                "portal",
-                "command_block",
-                "reinforced",
-            ]
-            .iter()
-            .any(|n| s.name.contains(n))
+            ["bedrock", "barrier", "obsidian", "portal", "command_block", "reinforced"]
+                .iter()
+                .any(|n| s.name.contains(n))
         });
         if lasting {
             continue;
@@ -408,12 +391,11 @@ struct Menu {
     opened: Instant,
     orbs: [glam::DVec3; ABILITIES.len()],
 }
-const ABILITIES: [(&str, &str); 5] = [
+const ABILITIES: [(&str, &str); 4] = [
     ("Starwyrm", "A dragon of night sky. U: supernova"),
     ("Singularity", "A black hole that eats the land"),
     ("Constellation", "Draw with stars, then set them alight"),
     ("Moonfall", "Bring down the moon. Stand well back"),
-    ("Eclipse Sundering", "Sever the sun; four faults split the earth"),
 ];
 
 /// Seconds a black hole feeds before it collapses, and the collapse.
@@ -494,7 +476,7 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
     };
     let side = glam::DVec3::new(-flat.z, 0.0, flat.x);
     let orbs = std::array::from_fn(|i| {
-        let across = (i as f64 - (ABILITIES.len() - 1) as f64 / 2.0) * 0.36;
+        let across = (i as f64 - (ABILITIES.len() - 1) as f64 / 2.0) * 0.42;
         (flat + side * across + glam::DVec3::Y * 0.08).normalize()
     });
     *menu = Some(Menu {
@@ -527,7 +509,7 @@ pub(super) fn click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
     drop(menu);
     match picked {
         0 => wyrm_key(game, KeyCode::KeyB),
-        1 | 3 | 4 => {
+        1 | 3 => {
             *lock(&AIM) = Some(picked);
             game.send_overlay_message(Text::literal("Left-click: place it. Right-click: cancel"));
         }
@@ -619,30 +601,6 @@ static SKY: Mutex<Option<Sky>> = Mutex::new(None);
 static BURNS: Mutex<Vec<Vec<[f64; 3]>>> = Mutex::new(Vec::new());
 static BURNING: Mutex<Option<Burn>> = Mutex::new(None);
 
-/// Eclipse Sundering: twin-ring solar eclipse + four radial tectonic fissures.
-const ECLIPSE_CHARGE: f64 = 2.6;
-const ECLIPSE_AFTER: f64 = 14.0;
-const ECLIPSE_AWAY: f64 = 92.0;
-const ECLIPSE_CRATER: (f64, f64, f64) = (56.0, 34.0, 26.0);
-
-struct Eclipse {
-    born: Instant,
-    target: glam::DVec3,
-    yaw: f64,
-    severed: bool,
-}
-static ECLIPSE: Mutex<Option<Eclipse>> = Mutex::new(None);
-static ECLIPSE_QUEUED: Mutex<Vec<([f64; 3], f64)>> = Mutex::new(Vec::new());
-static SUNDERING: Mutex<Option<SunderingJob>> = Mutex::new(None);
-
-struct SunderingJob {
-    centre: [f64; 3],
-    yaw: f64,
-    ticks: u64,
-    cells: Vec<Cell>,
-    blasts: Vec<(u64, [f64; 3], f32)>,
-}
-
 struct Burn {
     /// `(distance along the lines, block, charred)`, the farthest first.
     cells: Vec<(f64, [i32; 3], bool)>,
@@ -672,14 +630,10 @@ fn placing_click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
         if pressed {
             *aim = None;
             if left {
-                match what {
-                    3 => drop_moon(game),
-                    4 => start_eclipse(game),
-                    _ => {
-                        if let Some(ground) = aimed_ground(game, 26.0) {
-                            open_hole(game, ground);
-                        }
-                    }
+                if what == 3 {
+                    drop_moon(game);
+                } else if let Some(ground) = aimed_ground(game, 26.0) {
+                    open_hole(game, ground);
                 }
             }
         }
@@ -710,259 +664,19 @@ fn placing_click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
 fn aim_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
     let what = (*lock(&AIM))?;
     let moon = what == 3;
-    let eclipse = what == 4;
-    let least = if eclipse {
-        ECLIPSE_AWAY
-    } else if moon {
-        MOON_AWAY
-    } else {
-        26.0
-    };
-    let ground = aimed_ground(game, least)?;
-    let (_, _, flat) = gaze(game)?;
-    let yaw = flat.z.atan2(flat.x) as f32;
+    let ground = aimed_ground(game, if moon { MOON_AWAY } else { 26.0 })?;
     let mut data = [0.0; 16];
     data[0] = EPOCH.elapsed().as_secs_f32();
     data[8] = 4.0;
-    // How far its harm reaches, the size and height of the ghost, and mode/yaw.
-    data[1] = if eclipse {
-        ECLIPSE_CRATER.0 as f32
-    } else if moon {
-        MOON_CRATER.0 as f32
-    } else {
-        16.0
-    };
-    data[2] = if eclipse {
-        44.0
-    } else if moon {
-        36.0
-    } else {
-        2.3
-    };
-    data[3] = if eclipse {
-        38.0
-    } else if moon {
-        30.0
-    } else {
-        11.0
-    };
-    data[4] = if eclipse { 1.0 } else { 0.0 };
-    data[5] = yaw;
+    // How far its harm reaches, and the size and height of the ghost.
+    data[1] = if moon { MOON_CRATER.0 as f32 } else { 16.0 };
+    data[2] = if moon { 36.0 } else { 2.3 };
+    data[3] = if moon { 30.0 } else { 11.0 };
     Some(SceneEffect {
         shader: SHADER,
         data,
         points: vec![(ground, 0.0)],
     })
-}
-
-fn start_eclipse(game: &mut Game<'_>) {
-    let Some(target) = aimed_ground(game, ECLIPSE_AWAY) else {
-        return;
-    };
-    let Some((_, _, flat)) = gaze(game) else {
-        return;
-    };
-    let yaw = flat.z.atan2(flat.x);
-    *lock(&ECLIPSE) = Some(Eclipse {
-        born: Instant::now(),
-        target,
-        yaw,
-        severed: false,
-    });
-    game.send_overlay_message(Text::literal(if game.integrated.is_some() {
-        "Eclipse Sundering: the sun is severed"
-    } else {
-        "Eclipse Sundering (only visual on a server)"
-    }));
-}
-
-fn eclipse_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
-    let singleplayer = game.integrated.is_some();
-    let mut guard = lock(&ECLIPSE);
-    let over = guard.as_ref().is_some_and(|e| {
-        e.born.elapsed().as_secs_f64() > ECLIPSE_CHARGE + ECLIPSE_AFTER
-    });
-    if over || game.player.is_none() {
-        *guard = None;
-    }
-    let eclipse = guard.as_mut()?;
-    let age = eclipse.born.elapsed().as_secs_f64();
-    if age >= ECLIPSE_CHARGE && !eclipse.severed {
-        eclipse.severed = true;
-        if singleplayer {
-            lock(&ECLIPSE_QUEUED).push((eclipse.target.to_array(), eclipse.yaw));
-        }
-    }
-    let mut data = [0.0; 16];
-    data[0] = age as f32;
-    data[1] = ECLIPSE_CHARGE as f32;
-    data[2] = eclipse.yaw as f32;
-    data[8] = 6.0;
-    Some(SceneEffect {
-        shader: SHADER,
-        data,
-        points: vec![(eclipse.target, 0.0)],
-    })
-}
-
-fn sundering_cells(centre: [f64; 3], yaw: f64) -> Vec<Cell> {
-    let mut cells = crater(centre, ECLIPSE_CRATER);
-    let [cx, cy, cz] = centre.map(|v| v.floor() as i32);
-    // Four radial tectonic fissures tearing out from the caldera.
-    for arm in 0..4 {
-        let angle = yaw + arm as f64 * std::f64::consts::FRAC_PI_2 + 0.35;
-        let dx_dir = angle.cos();
-        let dz_dir = angle.sin();
-        for step in 28..=128 {
-            let dist = step as f64;
-            let width = (9.5 - dist * 0.045).max(3.5);
-            let depth = (22.0 - dist * 0.11).max(7.0);
-            let bx = (cx as f64 + dx_dir * dist).floor() as i32;
-            let bz = (cz as f64 + dz_dir * dist).floor() as i32;
-            for w in -(width as i32)..=width as i32 {
-                let perp_x = -dz_dir * w as f64;
-                let perp_z = dx_dir * w as f64;
-                let x = bx + perp_x.round() as i32;
-                let z = bz + perp_z.round() as i32;
-                let edge = (w.abs() as f64) / width;
-                let trench_depth = (depth * (1.0 - edge * edge)).round() as i32;
-                for d in -trench_depth..=6 {
-                    let y = cy + d;
-                    let charred = d <= -trench_depth + 2 || edge > 0.82;
-                    let molten = !charred && d <= -trench_depth + 4 && (x ^ z).abs() % 3 == 0;
-                    cells.push(Cell {
-                        at: [x, y, z],
-                        charred,
-                        molten,
-                        distance: dist * dist + (d * d) as f64,
-                    });
-                }
-            }
-        }
-    }
-    cells.sort_by(|a, b| b.distance.total_cmp(&a.distance));
-    cells
-}
-
-fn eclipse_tick(game: &mut Game<'_>) {
-    let queued = std::mem::take(&mut *lock(&ECLIPSE_QUEUED));
-    if let Some((centre, yaw)) = queued.last() {
-        let [x, y, z] = *centre;
-        let mut blasts = vec![(0, [x, y + 2.0, z], 18.0)];
-        for arm in 0..4 {
-            let angle = *yaw + arm as f64 * std::f64::consts::FRAC_PI_2 + 0.35;
-            for (i, dist) in [34.0, 68.0, 104.0].iter().enumerate() {
-                blasts.push((
-                    (i as u64 + 1) * 5,
-                    [x + angle.cos() * dist, y + 1.0, z + angle.sin() * dist],
-                    11.0,
-                ));
-            }
-        }
-        let cells = if game.ui.rules.bool("mob_griefing") {
-            sundering_cells(*centre, *yaw)
-        } else {
-            Vec::new()
-        };
-        *lock(&SUNDERING) = Some(SunderingJob {
-            centre: *centre,
-            yaw: *yaw,
-            ticks: 0,
-            cells,
-            blasts,
-        });
-    }
-    let mut guard = lock(&SUNDERING);
-    let Some(job) = guard.as_mut() else {
-        return;
-    };
-    job.ticks += 1;
-    let ticks = job.ticks;
-    // Detonate scheduled fissures.
-    let mut remaining_blasts = Vec::with_capacity(job.blasts.len());
-    for (at_tick, pos, power) in job.blasts.iter().copied() {
-        if ticks >= at_tick {
-            let source = super::explosion::ExplosionSource::default();
-            if let Err(error) = game.explode(pos, power, source) {
-                log::warn!("Starwyrm: eclipse blast failed: {error}");
-            }
-        } else {
-            remaining_blasts.push((at_tick, pos, power));
-        }
-    }
-    job.blasts = remaining_blasts;
-    // Pull mobs slightly toward the caldera rim, then launch them.
-    let [cx, cy, cz] = job.centre;
-    for mob in &mut game.mobs {
-        let dx = mob.position.x - cx;
-        let dz = mob.position.z - cz;
-        let r = (dx * dx + dz * dz).sqrt();
-        if r < 96.0 && r > 0.1 {
-            let push = (1.0 - r / 96.0) * 0.45;
-            mob.velocity.x += (dx / r) * push;
-            mob.velocity.z += (dz / r) * push;
-            if ticks < 25 {
-                mob.velocity.y += 0.22;
-            }
-        }
-        let _ = cy;
-    }
-    // Carve the caldera and fissures aggressively.
-    let registry = &game.pack.assets.registry;
-    let states = [
-        "minecraft:air",
-        "minecraft:blackstone",
-        "minecraft:magma_block",
-        "minecraft:lava",
-    ]
-    .map(|name| registry.default_state(name));
-    let [Some(air), Some(stone), Some(magma), Some(lava)] = states else {
-        job.cells.clear();
-        return;
-    };
-    let budget = PER_TICK * 3;
-    let mut changed = 0;
-    while changed < budget {
-        let Some(cell) = job.cells.pop() else {
-            break;
-        };
-        let [x, y, z] = cell.at;
-        let old = game.world.block(x, y, z);
-        if game.world.is_air(old) {
-            continue;
-        }
-        let lasting = game.pack.assets.registry.state(old).is_some_and(|s| {
-            [
-                "bedrock",
-                "barrier",
-                "obsidian",
-                "portal",
-                "command_block",
-                "reinforced",
-            ]
-            .iter()
-            .any(|n| s.name.contains(n))
-        });
-        if lasting {
-            continue;
-        }
-        let new = if cell.molten {
-            lava
-        } else if !cell.charred {
-            air
-        } else if (x * 31 + y * 17 + z * 13).rem_euclid(5) == 0 {
-            magma
-        } else {
-            stone
-        };
-        if game.place_state(cell.at, new, !cell.charred, true).is_ok() {
-            changed += 1;
-        }
-    }
-    if job.cells.is_empty() && job.blasts.is_empty() {
-        let _ = job.yaw;
-        *guard = None;
-    }
 }
 
 fn drop_moon(game: &mut Game<'_>) {
@@ -1019,13 +733,7 @@ fn moon_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
 
 fn moon_tick(game: &mut Game<'_>) {
     for [x, y, z] in std::mem::take(&mut *lock(&IMPACTS)) {
-        for (dx, dz, power) in [
-            (0.0, 0.0, 16.0),
-            (30.0, 0.0, 9.0),
-            (-30.0, 0.0, 9.0),
-            (0.0, 30.0, 9.0),
-            (0.0, -30.0, 9.0),
-        ] {
+        for (dx, dz, power) in [(0.0, 0.0, 16.0), (30.0, 0.0, 9.0), (-30.0, 0.0, 9.0), (0.0, 30.0, 9.0), (0.0, -30.0, 9.0)] {
             let source = super::explosion::ExplosionSource::default();
             if let Err(error) = game.explode([x + dx, y + 2.0, z + dz], power, source) {
                 log::warn!("Starwyrm: the impact failed: {error}");
@@ -1152,16 +860,9 @@ fn burn_tick(game: &mut Game<'_>) {
             continue;
         }
         let lasting = game.pack.assets.registry.state(old).is_some_and(|s| {
-            [
-                "bedrock",
-                "barrier",
-                "obsidian",
-                "portal",
-                "command_block",
-                "reinforced",
-            ]
-            .iter()
-            .any(|n| s.name.contains(n))
+            ["bedrock", "barrier", "obsidian", "portal", "command_block", "reinforced"]
+                .iter()
+                .any(|n| s.name.contains(n))
         });
         if lasting {
             continue;
@@ -1283,11 +984,7 @@ fn hole_tick(game: &mut Game<'_>) {
         return;
     }
     for mob in &mut game.mobs {
-        let (dx, dy, dz) = (
-            cx - mob.position.x,
-            cy - mob.position.y,
-            cz - mob.position.z,
-        );
+        let (dx, dy, dz) = (cx - mob.position.x, cy - mob.position.y, cz - mob.position.z);
         let far = (dx * dx + dy * dy + dz * dz).sqrt();
         if far > 40.0 || far < 1.0 {
             continue;
@@ -1318,16 +1015,9 @@ fn hole_tick(game: &mut Game<'_>) {
                 continue;
             }
             let lasting = game.pack.assets.registry.state(old).is_some_and(|s| {
-                [
-                    "bedrock",
-                    "barrier",
-                    "obsidian",
-                    "portal",
-                    "command_block",
-                    "reinforced",
-                ]
-                .iter()
-                .any(|n| s.name.contains(n))
+                ["bedrock", "barrier", "obsidian", "portal", "command_block", "reinforced"]
+                    .iter()
+                    .any(|n| s.name.contains(n))
             });
             if !lasting && let Err(error) = game.place_state([x, y, z], air, false, true) {
                 log::debug!("Starwyrm: could not take a block: {error:?}");
@@ -1347,14 +1037,7 @@ pub(super) fn frame(game: &mut Game<'_>, batch: &mut HudBatch) {
     let aim = aim_effect(game);
     let sky = sky_effect(game);
     let moon = moon_effect(game);
-    let eclipse = eclipse_effect(game);
-    let effect = menu_effect(game, batch)
-        .or(aim)
-        .or(eclipse)
-        .or(moon)
-        .or(sky)
-        .or(wyrm)
-        .or(hole);
+    let effect = menu_effect(game, batch).or(aim).or(moon).or(sky).or(wyrm).or(hole);
     if let Some(renderer) = &mut game.renderer {
         renderer.set_scene_effect(effect);
     }
@@ -1567,13 +1250,13 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
         let line = smoothstep(0.47, 0.5, max(f.x, f.y));
         colour -= vec3<f32>(0.16, 0.14, 0.08) * line * exp(-length(at.xz) * 0.09);
     }
-    for (var i = 0; i < 5; i++) {
+    for (var i = 0; i < 4; i++) {
         let c = normalize(fx.points[i].xyz);
         let side = normalize(cross(c, vec3<f32>(0.0, 1.0, 0.0)));
         let up = cross(side, c);
         let front = dot(dir, c);
         if (front < 0.8) { continue; }
-        let size = select(0.12, 0.145, over == i);
+        let size = select(0.13, 0.155, over == i);
         let pop = smoothstep(0.2, 0.6, age);
         let q = vec2<f32>(dot(dir, side), dot(dir, up)) / front / (size * max(pop, 0.001));
         let r = length(q);
@@ -1599,14 +1282,6 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
             let body = 1.0 - smoothstep(0.42, 0.45, length(m));
             let lit = vec3<f32>(0.75, 0.72, 0.7) * (0.25 + rock) + vec3<f32>(1.0, 0.35, 0.05) * smoothstep(0.1, -0.45, along) * 1.2;
             orb = mix(orb, lit, body);
-        } else if (i == 4) {
-            // Twin-ring eclipse with four fault rays.
-            let ang = atan2(q.y, q.x);
-            let corona = exp(-abs(r - 0.56) * 10.0) * (0.7 + 0.3 * sin(ang * 12.0 - age * 5.0));
-            let fault = pow(max(cos(ang * 2.0 + 0.35), 0.0), 16.0) * smoothstep(0.5, 1.0, r);
-            let core = 1.0 - smoothstep(0.42, 0.47, r);
-            orb = vec3<f32>(1.0, 0.55, 0.12) * corona * 1.6 + vec3<f32>(1.0, 0.25, 0.05) * fault * 2.2;
-            orb = mix(orb, vec3<f32>(0.04, 0.01, 0.06) + vec3<f32>(1.0, 0.85, 0.5) * exp(-abs(r - 0.42) * 35.0), core);
         } else if (i == 2) {
             orb = vec3<f32>(0.01, 0.02, 0.09) + nebula(0.6) * noise(vec3<f32>(q * 3.0, age * 0.3)) * 0.12;
             var stars = array<vec2<f32>, 5>(vec2<f32>(-0.65, -0.2), vec2<f32>(-0.25, 0.4), vec2<f32>(0.1, -0.1), vec2<f32>(0.42, 0.3), vec2<f32>(0.66, -0.3));
@@ -1643,115 +1318,32 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     return vec4<f32>(colour * cover, cover);
 }
 
-// --- aiming the singularity / moon / eclipse ---
+// --- aiming the singularity ---
 fn aim_marker(dir: vec3<f32>, surface: f32) -> vec4<f32> {
     let t = fx.data[0].x;
     let ground = fx.points[0].xyz;
     let reach = fx.data[0].y;
     let ghost = fx.data[0].z;
-    let eclipse_mode = fx.data[0].w > 0.5;
-    let yaw = fx.data[1].x;
     let c = ground + vec3<f32>(0.0, fx.data[0].w, 0.0);
-    let tint = select(vec3<f32>(0.65, 0.35, 1.0), vec3<f32>(1.0, 0.52, 0.12), eclipse_mode);
+    let violet = vec3<f32>(0.65, 0.35, 1.0);
     var light = vec3<f32>(0.0);
     if (surface < 9000.0) {
         let p = dir * surface;
-        let rel = p.xz - ground.xz;
-        let r = length(rel);
-        let angle = atan2(rel.y, rel.x);
+        let r = distance(p.xz, ground.xz);
+        let angle = atan2(p.z - ground.z, p.x - ground.x);
+        // The reach of its pull, turning.
         let outer = exp(-abs(r - reach) * 1.5) * step(0.35, fract(angle * reach * 0.24 - t * 0.6));
         let inner = exp(-abs(r - 4.0 - sin(t * 3.0)) * 3.0);
-        light += tint * (outer + inner) * 1.4 * step(abs(p.y - ground.y), max(reach * 0.75, 12.0));
-        if (eclipse_mode) {
-            let fault_ang = angle - yaw - 0.35;
-            let fault = pow(abs(cos(fault_ang * 2.0)), 48.0) * smoothstep(8.0, 24.0, r) * (1.0 - smoothstep(105.0, 130.0, r));
-            light += vec3<f32>(1.0, 0.32, 0.06) * fault * (1.8 + 0.5 * sin(t * 10.0 - r * 0.2));
-        }
+        light += violet * (outer + inner) * 1.4 * step(abs(p.y - ground.y), max(reach * 0.75, 12.0));
     }
+    // Where it will hang, seen through everything.
     let along = dot(c, dir);
     if (along > 0.0) {
         let miss = length(dir * along - c);
-        light += tint * (exp(-abs(miss - ghost) * 3.0) + 0.3 * exp(-miss * miss * 0.3 / (ghost * 0.4)));
+        light += violet * (exp(-abs(miss - ghost) * 3.0) + 0.3 * exp(-miss * miss * 0.3 / (ghost * 0.4)));
     }
-    light += tint * exp(-pass_distance(dir, ground, c) * 7.0) * (0.35 + 0.3 * sin(t * 8.0));
+    light += violet * exp(-pass_distance(dir, ground, c) * 7.0) * (0.35 + 0.3 * sin(t * 8.0));
     return vec4<f32>(light, 0.0);
-}
-
-// --- eclipse sundering ---
-fn eclipse_sundering(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
-    let age = fx.data[0].x;
-    let charge = max(fx.data[0].y, 0.1);
-    let yaw = fx.data[0].z;
-    let ground = fx.points[0].xyz;
-    let sky = surface > 9000.0;
-    let p = dir * min(surface, 9000.0);
-    let k = clamp(age / charge, 0.0, 1.0);
-    let post = max(age - charge, 0.0);
-    let fade = 1.0 - smoothstep(9.0, 14.0, post);
-    let ambience = smoothstep(0.0, 1.2, age) * fade;
-    var light = vec3<f32>(0.0);
-    var dim = 0.55 * ambience;
-    if (sky) {
-        let high = max(dir.y, 0.0);
-        let cloud = fbm(vec3<f32>(dir.xz / (high + 0.22) * 2.4, age * 0.12));
-        let tint = mix(vec3<f32>(0.25, 0.04, 0.12), vec3<f32>(1.0, 0.32, 0.06), smoothstep(0.35, 0.85, cloud));
-        light += tint * (0.35 + cloud * 1.2) * ambience;
-        dim = 0.94 * ambience;
-    }
-    // Solar eclipse high above the target.
-    let sun_c = ground + vec3<f32>(0.0, 92.0, 0.0);
-    let along = dot(sun_c, dir);
-    if (along > 0.0) {
-        let miss = length(dir * along - sun_c);
-        let radius = 20.0 + k * 6.0 + post * 2.5;
-        let ring = exp(-abs(miss - radius) * 0.45) * (1.2 + 0.5 * fbm(dir * 25.0 + vec3<f32>(age * 1.8)));
-        let corona = exp(-max(miss - radius, 0.0) * 0.08) * (0.5 + 0.5 * noise(dir * 14.0 - vec3<f32>(0.0, age * 2.0, 0.0)));
-        let umbra = 1.0 - smoothstep(radius * 0.78, radius * 0.96, miss);
-        light = mix(light, vec3<f32>(0.02, 0.0, 0.04), umbra * ambience);
-        light += mix(vec3<f32>(1.0, 0.78, 0.35), vec3<f32>(0.9, 0.18, 0.55), k) * (ring + corona) * ambience * 1.8;
-        if (post > 0.0 && post < 2.2) {
-            let lance = exp(-miss * 0.22) * exp(-post * 2.2) * 5.0;
-            light += vec3<f32>(1.0, 0.92, 0.75) * lance;
-        }
-    }
-    // Ground fissures & shock rings.
-    if (!sky) {
-        let rel = p.xz - ground.xz;
-        let r = length(rel);
-        let ang = atan2(rel.y, rel.x);
-        let fault = pow(abs(cos((ang - yaw - 0.35) * 2.0)), 36.0) * (1.0 - smoothstep(95.0, 132.0, r));
-        let wave = post * 78.0;
-        let ring = exp(-abs(r - wave) * 0.22) * exp(-post * 0.55) * 2.8;
-        let heat = (k * 0.6 + step(0.01, post) * 1.4) * fade;
-        light += vec3<f32>(1.0, 0.36, 0.05) * (fault * heat * 2.4 + ring);
-        let caldera_rim = exp(-abs(r - 56.0) * 0.35) * (0.4 + k * 1.2) * fade;
-        light += vec3<f32>(1.0, 0.68, 0.22) * caldera_rim * 1.7;
-    }
-    // Vertical plasma pillars along the four faults after severing.
-    if (post > 0.0) {
-        let reach = min(post * 95.0, 125.0);
-        for (var i = 0; i < 4; i++) {
-            let a = yaw + f32(i) * 1.5707963 + 0.35;
-            let d_xz = vec2<f32>(cos(a), sin(a));
-            for (var s = 1; s <= 3; s++) {
-                let dist = f32(s) * 34.0;
-                if (dist > reach) { continue; }
-                let base = ground + vec3<f32>(d_xz.x * dist, 0.0, d_xz.y * dist);
-                let top = base + vec3<f32>(0.0, 68.0 * exp(-post * 0.22), 0.0);
-                let d = pass_distance(dir, base, top);
-                let since = (post - dist / 95.0);
-                if (since > 0.0) {
-                    light += vec3<f32>(1.0, 0.52, 0.14) * exp(-d * 0.42) * exp(-since * 0.65) * 1.9;
-                }
-            }
-        }
-    }
-    // Flash on severing.
-    if (post > 0.0 && post < 1.2) {
-        light += vec3<f32>(1.0, 0.94, 0.85) * exp(-post * 5.5) * 1.6;
-    }
-    let _ = pos;
-    return vec4<f32>(light, clamp(dim, 0.0, 1.0));
 }
 
 // --- the constellation ---
@@ -2215,8 +1807,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let raw = textureLoad(depth, vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0)), 0);
     let dir = normalize(unproject(uv, 0.5));
     let surface = select(10000.0, length(unproject(uv, max(raw, 0.000001))), raw > 0.0);
-    // The menu, eclipse, moon, constellation, black hole, and aim marker draw on their own.
-    if (fx.data[2].x > 5.5) { return eclipse_sundering(pos, dir, surface); }
+    // The menu and the black hole draw on their own.
     if (fx.data[2].x > 4.5) { return moonfall(pos, dir, surface); }
     if (fx.data[2].x > 3.5) { return aim_marker(dir, surface); }
     if (fx.data[2].x > 2.5) { return constellation(pos, dir, surface); }
