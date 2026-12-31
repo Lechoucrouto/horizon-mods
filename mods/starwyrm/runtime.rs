@@ -1,5 +1,6 @@
 // Starwyrm: the dragon's flight and its supernova are worked out here;
 // `SHADER` draws them.
+use super::native_world_edit::{NativeBlockEdit, NativeBlockRun};
 use super::{Game, Screen};
 use horizon_client::gfx::effect::SceneEffect;
 use horizon_client::hud::{HudBatch, rgba};
@@ -600,31 +601,25 @@ static MOON: Mutex<Option<Moon>> = Mutex::new(None);
 
 /// The Unmaking: the void's final radius, when it ignites, how long it takes
 /// to grow, when it folds shut, when it is all over, and how near it may be.
+/// The blocks go just after `BREAK`, with the flash already on screen.
 const VOID: f64 = 72.0;
 const WAKE: f64 = 4.0;
 const GROW: f64 = 20.0;
 const SHUT: f64 = 27.0;
 const DONE: f64 = 36.0;
-/// The void waits here until the deleting has caught up.
-const HOLD: f64 = 26.9;
+const BREAK: f64 = 29.25;
 const VOID_AWAY: f64 = 95.0;
 
 struct Unmaking {
     born: Instant,
     centre: glam::DVec3,
-    last_frame: Instant,
-    /// When the land was all gone, and the void could fold shut.
-    shut: Option<Instant>,
 }
 static UNMAKING: Mutex<Option<Unmaking>> = Mutex::new(None);
 static UNMAKE: Mutex<Vec<[f64; 3]>> = Mutex::new(Vec::new());
 static ERASING: Mutex<Option<Erase>> = Mutex::new(None);
-/// Tenths of a block the server has erased out to, so the void never shows
-/// further than the land is really gone.
-static ERASED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// Blocks the void may delete a tick: the player's side lowers it when frames
-/// come slowly.
-static BUDGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1500);
+/// Set as the screen whites out: the built-in server then swaps the land for
+/// the crater it has been working out.
+static FLASH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static IMPACTS: Mutex<Vec<[f64; 3]>> = Mutex::new(Vec::new());
 static SKY: Mutex<Option<Sky>> = Mutex::new(None);
 /// Constellations for the built-in server to burn in, and the one burning.
@@ -783,12 +778,10 @@ fn unmake(game: &mut Game<'_>) {
     let Some(ground) = aimed_ground(game, VOID_AWAY) else {
         return;
     };
-    ERASED.store(0, std::sync::atomic::Ordering::Relaxed);
+    FLASH.store(false, std::sync::atomic::Ordering::Relaxed);
     *lock(&UNMAKING) = Some(Unmaking {
         born: Instant::now(),
         centre: ground,
-        last_frame: Instant::now(),
-        shut: None,
     });
     if game.integrated.is_some() {
         lock(&UNMAKE).push(ground.to_array());
@@ -808,46 +801,21 @@ fn void_radius(t: f64) -> f64 {
 }
 
 fn unmaking_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let server = game.integrated.is_some() && game.ui.rules.bool("mob_griefing");
     let mut guard = lock(&UNMAKING);
-    let over = guard.as_ref().is_some_and(|u| {
-        u.shut
-            .is_some_and(|at| at.elapsed().as_secs_f64() > DONE - HOLD)
-    });
+    let over = guard
+        .as_ref()
+        .is_some_and(|u| u.born.elapsed().as_secs_f64() > DONE);
     if over || game.player.is_none() {
         *guard = None;
     }
-    let u = guard.as_mut()?;
-    // Slow frames mean the game can't keep up with the deleting: ease off.
-    let frame = u.last_frame.elapsed().as_secs_f64();
-    u.last_frame = Instant::now();
-    let budget = BUDGET.load(Relaxed);
-    BUDGET.store(
-        if frame > 0.04 {
-            (budget * 9 / 10).max(300)
-        } else {
-            (budget + 25).min(2500)
-        },
-        Relaxed,
-    );
+    let u = guard.as_ref()?;
     let age = u.born.elapsed().as_secs_f64();
-    let erased = f64::from(ERASED.load(Relaxed)) / 10.0;
-    // It stays open until the land is gone, however long that takes.
-    if u.shut.is_none() && age >= HOLD && (!server || erased >= VOID || age > 90.0) {
-        u.shut = Some(Instant::now());
+    if age >= BREAK {
+        FLASH.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let shown = match u.shut {
-        Some(at) => HOLD + at.elapsed().as_secs_f64(),
-        None => age.min(HOLD),
-    };
-    let mut radius = void_radius(shown);
-    if server {
-        radius = radius.min(erased + 2.0);
-    }
-    radius *= 1.0 - smooth(SHUT, SHUT + 2.0, shown);
+    let radius = void_radius(age) * (1.0 - smooth(SHUT, SHUT + 2.0, age));
     let mut data = [0.0; 16];
-    data[0] = shown as f32;
+    data[0] = age as f32;
     data[1] = radius as f32;
     data[8] = 6.0;
     Some(SceneEffect {
@@ -857,45 +825,90 @@ fn unmaking_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
     })
 }
 
-/// The server's side of the void. It clears one 16-block chunk section at a
-/// time, nearest first, so each is redrawn about once rather than every tick a
-/// thin shell passes through it.
+/// The server's side of the void. While it swells, the crater is worked out a
+/// few chunks a tick and nothing is touched. At the flash it is all written at
+/// once: whole runs of blocks straight into the chunks, each sent again whole.
 struct Erase {
     centre: [i32; 3],
     ticks: u64,
-    /// `(nearest distance, section)`, the farthest first.
-    sections: Vec<(f64, [i32; 3])>,
-    /// The current section's blocks still to look at.
-    cells: Vec<[i32; 3]>,
-    /// Nothing within this of the centre is left.
-    clear: f64,
+    /// Chunks still to work out.
+    chunks: Vec<[i32; 2]>,
+    /// One edit a chunk: the hole, and its scorched skin.
+    hollow: Vec<NativeBlockEdit>,
+    skin: Vec<NativeBlockEdit>,
 }
 
-/// From `centre` to the nearest block of a section.
-fn nearest(centre: [i32; 3], section: [i32; 3]) -> f64 {
-    let d: [i32; 3] = std::array::from_fn(|i| {
-        let low = section[i] * 16;
-        centre[i].clamp(low, low + 15) - centre[i]
-    });
-    f64::from(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+/// How far past the hole the skin goes.
+const SKIN: f64 = 1.6;
+const CHUNKS_A_TICK: usize = 8;
+
+fn edit(palette: &[&str], runs: Vec<NativeBlockRun>) -> NativeBlockEdit {
+    NativeBlockEdit {
+        palette: palette.iter().map(|&name| name.to_owned()).collect(),
+        runs,
+        ..Default::default()
+    }
 }
 
-fn sections(centre: [i32; 3]) -> Vec<(f64, [i32; 3])> {
-    let reach = VOID as i32 + 1;
-    let range = |i: usize| (centre[i] - reach).div_euclid(16)..=(centre[i] + reach).div_euclid(16);
-    let mut list = Vec::new();
-    for x in range(0) {
-        for y in range(1) {
-            for z in range(2) {
-                let d = nearest(centre, [x, y, z]);
-                if d < VOID {
-                    list.push((d, [x, y, z]));
+/// Adds one chunk's share of the crater to the job.
+fn work_out(game: &Game<'_>, job: &mut Erase, [cx, cz]: [i32; 2]) {
+    let [x0, y0, z0] = job.centre;
+    let named = |x: i32, y: i32, z: i32, name: &str| {
+        game.pack
+            .assets
+            .registry
+            .state(game.world.block(x, y, z))
+            .is_some_and(|s| s.name.contains(name))
+    };
+    let (mut hollow, mut skin) = (Vec::new(), Vec::new());
+    for x in cx * 16..cx * 16 + 16 {
+        for z in cz * 16..cz * 16 + 16 {
+            let flat = f64::from((x - x0).pow(2) + (z - z0).pow(2));
+            let outer = (VOID + SKIN) * (VOID + SKIN) - flat;
+            if outer <= 0.0 {
+                continue;
+            }
+            let run = |y: i32, height: i32, block: u32| NativeBlockRun {
+                x,
+                z,
+                y,
+                height: height as u32,
+                surface: None,
+                block,
+                only: None,
+            };
+            let deep = y0 - outer.sqrt() as i32;
+            let inner = VOID * VOID - flat;
+            // Where the hole starts in this column; none past its edge.
+            let floor = (inner > 0.0).then(|| {
+                let half = inner.sqrt() as i32;
+                let mut low = y0 - half;
+                // Bedrock stays.
+                while low < y0 + half && named(x, low, z, "bedrock") {
+                    low += 1;
                 }
+                hollow.push(run(low, y0 + half - low + 1, 0));
+                low
+            });
+            // Under the hole, or the column's part of its rim.
+            for y in deep..floor.unwrap_or(y0 + 1) {
+                if game.world.is_air(game.world.block(x, y, z)) || named(x, y, z, "bedrock") {
+                    continue;
+                }
+                let weeping = (x * 31 + y * 17 + z * 13).rem_euclid(11) == 0;
+                skin.push(run(y, 1, u32::from(weeping)));
             }
         }
     }
-    list.sort_by(|a, b| b.0.total_cmp(&a.0));
-    list
+    if !hollow.is_empty() {
+        job.hollow.push(edit(&["minecraft:air"], hollow));
+    }
+    if !skin.is_empty() {
+        job.skin.push(edit(
+            &["minecraft:blackstone", "minecraft:crying_obsidian"],
+            skin,
+        ));
+    }
 }
 
 fn erase_tick(game: &mut Game<'_>) {
@@ -903,12 +916,16 @@ fn erase_tick(game: &mut Game<'_>) {
     let mut erasing = lock(&ERASING);
     if let Some(&at) = fresh.last() {
         let centre = at.map(|v| v.floor() as i32);
+        let reach = (VOID + SKIN) as i32 + 1;
+        let span = |c: i32| (c - reach).div_euclid(16)..=(c + reach).div_euclid(16);
         *erasing = Some(Erase {
             centre,
             ticks: 0,
-            sections: sections(centre),
-            cells: Vec::new(),
-            clear: 0.0,
+            chunks: span(centre[0])
+                .flat_map(|x| span(centre[2]).map(move |z| [x, z]))
+                .collect(),
+            hollow: Vec::new(),
+            skin: Vec::new(),
         });
     }
     let Some(job) = erasing.as_mut() else {
@@ -916,8 +933,7 @@ fn erase_tick(game: &mut Game<'_>) {
     };
     job.ticks += 1;
     let time = job.ticks as f64 / 20.0;
-    let centre = job.centre;
-    let [cx, cy, cz] = centre.map(f64::from);
+    let [cx, cy, cz] = job.centre.map(f64::from);
     // Mobs are drawn in while it stands.
     for mob in &mut game.mobs {
         let (dx, dy, dz) = (cx - mob.position.x, cy - mob.position.y, cz - mob.position.z);
@@ -932,82 +948,27 @@ fn erase_tick(game: &mut Game<'_>) {
         *erasing = None;
         return;
     }
-    let registry = &game.pack.assets.registry;
-    let states = ["minecraft:air", "minecraft:blackstone", "minecraft:crying_obsidian"]
-        .map(|name| registry.default_state(name));
-    let [Some(air), Some(stone), Some(weeping)] = states else {
-        return;
-    };
-    let budget = BUDGET.load(std::sync::atomic::Ordering::Relaxed);
-    let (mut changed, mut looked) = (0, 0);
-    let wanted = void_radius(time);
-    while changed < budget && looked < 30_000 {
-        let Some(at) = job.cells.pop() else {
-            // Sections come nearest first, so the next one's distance is how
-            // far everything is gone.
-            job.clear = job.sections.last().map_or(VOID, |s| s.0);
-            if job.sections.last().is_none_or(|s| s.0 > wanted) {
-                break;
-            }
-            let Some((_, [sx, sy, sz])) = job.sections.pop() else {
-                break;
-            };
-            // Lowest first in the list, so it is cleared from the top.
-            for y in sy * 16..sy * 16 + 16 {
-                for z in sz * 16..sz * 16 + 16 {
-                    for x in sx * 16..sx * 16 + 16 {
-                        let (dx, dy, dz) = (x - centre[0], y - centre[1], z - centre[2]);
-                        if f64::from(dx * dx + dy * dy + dz * dz) < VOID * VOID {
-                            job.cells.push([x, y, z]);
-                        }
-                    }
-                }
-            }
-            continue;
-        };
-        looked += 1;
-        let [x, y, z] = at;
-        let old = game.world.block(x, y, z);
-        if game.world.is_air(old) {
-            continue;
-        }
-        let lasting = game.pack.assets.registry.state(old).is_some_and(|s| {
-            ["bedrock", "barrier", "portal", "command_block", "reinforced"]
-                .iter()
-                .any(|n| s.name.contains(n))
-        });
-        // No updates: water and sand stay where the void leaves them.
-        if !lasting && game.place_state(at, air, true, true).is_ok() {
-            changed += 1;
+    for _ in 0..3 {
+        if let Some(chunk) = job.chunks.pop() {
+            work_out(game, job, chunk);
         }
     }
-    ERASED.store((job.clear * 10.0) as u32, std::sync::atomic::Ordering::Relaxed);
-    // Finished: a scorched, weeping skin where it stopped.
-    if job.sections.is_empty() && job.cells.is_empty() {
-        ERASED.store((VOID * 10.0) as u32, std::sync::atomic::Ordering::Relaxed);
-        let reach = VOID as i32 + 1;
-        for x in -reach..=reach {
-            for z in -reach..=reach {
-                let flat = f64::from(x * x + z * z);
-                if flat >= VOID * VOID {
-                    continue;
-                }
-                // The block just under the bowl's floor in this column.
-                let y = centre[1] - (VOID * VOID - flat).sqrt() as i32 - 1;
-                let at = [centre[0] + x, y, centre[2] + z];
-                if game.world.is_air(game.world.block(at[0], at[1], at[2])) {
-                    continue;
-                }
-                let skin = if (x * 31 + z * 13).rem_euclid(11) == 0 {
-                    weeping
-                } else {
-                    stone
-                };
-                if let Err(error) = game.place_state(at, skin, true, true) {
-                    log::debug!("Starwyrm: could not scorch: {error:?}");
-                }
-            }
+    // The flash; or, should the player's side have gone, long after it.
+    let flashed = FLASH.load(std::sync::atomic::Ordering::Relaxed) || time > 90.0;
+    if !flashed || !job.chunks.is_empty() {
+        return;
+    }
+    let dimension = game.dim.id().to_owned();
+    for _ in 0..CHUNKS_A_TICK {
+        // The whole hole first, then its skin.
+        let Some(next) = job.hollow.pop().or_else(|| job.skin.pop()) else {
+            break;
+        };
+        if let Err(error) = game.native_edit_blocks(&dimension, &next) {
+            log::warn!("Starwyrm: the void could not take a chunk: {error}");
         }
+    }
+    if job.hollow.is_empty() && job.skin.is_empty() {
         *erasing = None;
     }
 }
@@ -1731,17 +1692,19 @@ fn constellation(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
 // --- the unmaking ---
 // Broken-glass cells: (distance to the nearest edge, the cell's own number).
 fn cracks(p: vec3<f32>) -> vec2<f32> {
-    // Only the eight cells nearest the point: a third of the work of all 27.
-    let cell = floor(p - 0.5);
+    let cell = floor(p);
     var first = 8.0;
     var second = 8.0;
     var id = 0.0;
-    for (var i = 0; i < 8; i++) {
-        let c = cell + vec3<f32>(f32(i & 1), f32((i >> 1u) & 1), f32((i >> 2u) & 1));
-        let jitter = vec3<f32>(hash(c), hash(c + 19.0), hash(c + 47.0));
-        let d = distance(p, c + 0.2 + jitter * 0.6);
-        if (d < first) { second = first; first = d; id = jitter.x * 7.31 % 1.0; }
-        else if (d < second) { second = d; }
+    for (var x = -1; x <= 1; x++) {
+        for (var y = -1; y <= 1; y++) {
+            for (var z = -1; z <= 1; z++) {
+                let c = cell + vec3<f32>(f32(x), f32(y), f32(z));
+                let d = distance(p, c + vec3<f32>(hash(c), hash(c + 19.0), hash(c + 47.0)));
+                if (d < first) { second = first; first = d; id = hash(c + 3.0); }
+                else if (d < second) { second = d; }
+            }
+        }
     }
     return vec2<f32>(second - first, id);
 }
@@ -1758,12 +1721,12 @@ fn unmaking(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     let to_c = normalize(c + vec3<f32>(0.0, 8.0, 0.0));
     let away = acos(clamp(dot(dir, to_c), -1.0, 1.0));
     // The sky splits, outwards from where it began.
-    let behind = radius > 0.3 && dot(c, dir) > 0.0 && length(dir * dot(c, dir) - c) < radius;
-    if (sky && after < 0.0 && !behind) {
+    if (sky && after < 0.0) {
         let spread = smoothstep(0.0, 6.0, age) * 3.3;
         let shard = cracks(dir * 5.0);
+        let fine = cracks(dir * 14.0 + 7.0);
         let reached = smoothstep(0.0, 0.3, spread - away - shard.y * 0.4);
-        let line = 1.0 - smoothstep(0.0, 0.035, shard.x);
+        let line = (1.0 - smoothstep(0.0, 0.035, shard.x)) + (1.0 - smoothstep(0.0, 0.05, fine.x)) * 0.35 * exp(-away * 1.6);
         let throb = 0.75 + 0.25 * sin(age * 9.0 - away * 8.0);
         // Bright where it began, faint at the far side of the sky.
         light += vec3<f32>(0.75, 0.85, 1.0) * line * reached * throb * (0.25 + 1.5 * exp(-away * 1.3));
@@ -1799,9 +1762,10 @@ fn unmaking(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
             let n = normalize(dir * max(t, 0.0) - c);
             let facing = abs(dot(n, dir));
             let shard = cracks(n * 4.5 + vec3<f32>(0.0, age * 0.25, 0.0));
+            let fine = cracks(n * 13.0 - vec3<f32>(age * 0.4));
             var inner = vec3<f32>(step(0.99, hash(floor((dir - n * 0.25) * 120.0))));
             inner += vec3<f32>(0.2, 0.02, 0.35) * pow(noise((dir + n) * 2.5 + vec3<f32>(age * 0.2)), 3.0);
-            let veins = 1.0 - smoothstep(0.0, 0.03, shard.x);
+            let veins = (1.0 - smoothstep(0.0, 0.03, shard.x)) + (1.0 - smoothstep(0.0, 0.05, fine.x)) * 0.3;
             inner += vec3<f32>(0.55, 0.35, 1.0) * veins * (0.35 + pow(1.0 - facing, 1.5));
             // The rim splits into its colours.
             let edge = 1.0 - facing;
@@ -1814,14 +1778,10 @@ fn unmaking(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
             let halo = miss - radius;
             if (halo >= 0.0) {
                 light += (vec3<f32>(0.6, 0.35, 1.0) * exp(-halo * 0.22) + vec3<f32>(1.0, 0.9, 1.0) * exp(-halo * 1.3)) * 0.9;
-            } else {
-                // Behind the land: only its outline shows through.
-                light += vec3<f32>(0.6, 0.35, 1.0) * (exp(halo * 0.5) * 0.7 + 0.08);
-                dim = max(dim, 0.75);
             }
         }
         // Lightning from its skin to the ground.
-        for (var i = 0; i < 5; i++) {
+        for (var i = 0; i < 9; i++) {
             let n = f32(i);
             let beat = floor(age * 7.0 + n * 0.37);
             if (hash(vec3<f32>(n, beat, 1.0)) < 0.45) { continue; }
@@ -1843,7 +1803,7 @@ fn unmaking(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
     }
     // Pieces of the world falling upwards into it.
     if (age > 2.0 && age < 28.0) {
-        for (var i = 0; i < 40; i++) {
+        for (var i = 0; i < 90; i++) {
             let n = f32(i);
             let life = fract(age * (0.18 + 0.15 * hash(vec3<f32>(n, 1.0, 7.0))) + hash(vec3<f32>(n, 2.0, 7.0)));
             let angle = hash(vec3<f32>(n, 3.0, 7.0)) * 6.283 + life * 2.5;
@@ -1883,7 +1843,7 @@ fn unmaking(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
             let glint = step(0.9, shard.y) * (0.4 + 0.6 * sin(after * 9.0 + shard.y * 90.0));
             light += vec3<f32>(0.8, 0.9, 1.0) * (piece * 1.1 + max(glint, 0.0) * 0.4) * fade * step(dot(vec3<f32>(1.0), vec3<f32>(f32(sky))), 1.5) * f32(sky);
         }
-        light += vec3<f32>(1.0) * exp(-after * 2.6) * 1.8;
+        light += vec3<f32>(1.0) * exp(-after * 1.3) * 2.2;
     }
     return vec4<f32>(light, clamp(dim, 0.0, 1.0));
 }
