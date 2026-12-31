@@ -92,3 +92,9 @@ bindings = [
     { name = "button", ty = "winit::event::MouseButton", value = "button" },
     { name = "pressed", ty = "bool", value = "pressed" },
 ]
+
+[[module]]
+id = "ability-pale-engine"
+file = "crates/horizon-client/src/game.rs"
+name = "starwyrm_ability_pale_engine"
+source = "abilities/pale_engine.rs"
