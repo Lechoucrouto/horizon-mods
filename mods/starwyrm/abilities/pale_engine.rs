@@ -222,7 +222,8 @@ fn tick_event(game: &mut Game<'_>, event: &mut Event) {
     if game.integrated.is_some() && age < CHARGE + 1.0 {
         let strength = 0.035 + 0.20 * (age / CHARGE).clamp(0.0, 1.0);
         for mob in &mut game.mobs {
-            let delta = c - mob.position;
+            let mob_position = DVec3::new(mob.position.x, mob.position.y, mob.position.z);
+            let delta = c - mob_position;
             let distance = delta.length();
             if distance > 2.0 && distance < RADIUS * 1.55 {
                 let falloff = 1.0 - distance / (RADIUS * 1.55);
