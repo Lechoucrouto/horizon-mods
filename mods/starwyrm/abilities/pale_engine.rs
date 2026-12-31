@@ -1,6 +1,6 @@
-//! The Pale Engine: a world-scale event horizon with an enormous, staged
-//! destructive impact. All authoritative block edits run on the built-in
-//! server; the scene effect is deliberately self-contained.
+// The Pale Engine: a world-scale event horizon with an enormous, staged
+// destructive impact. All authoritative block edits run on the built-in
+// server; the scene effect is deliberately self-contained.
 
 use super::native_world_edit::{NativeBlockEdit, NativeBlockRun};
 use super::starwyrm_api::{Ability, AbilityInfo, EffectBuilder, IconStyle, Rgb};

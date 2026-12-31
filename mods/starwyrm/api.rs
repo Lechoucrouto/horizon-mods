@@ -1,8 +1,8 @@
-//! Public building blocks for Starwyrm abilities.
-//!
-//! An ability is a small type implementing [`Ability`]. The registry stores
-//! its callbacks, so the game hooks do not need to know about individual
-//! abilities.
+// Public building blocks for Starwyrm abilities.
+//
+// An ability is a small type implementing [`Ability`]. The registry stores
+// its callbacks, so the game hooks do not need to know about individual
+// abilities.
 
 use glam::DVec3;
 use horizon_client::gfx::effect::SceneEffect;
