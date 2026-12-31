@@ -11,17 +11,16 @@ use horizon_os::time::Instant;
 use std::sync::Mutex;
 use winit::keyboard::KeyCode;
 
-/// The horizontal radius is over three times the Unmaking's radius. With the
-/// vertical semi-axis this affects roughly eighteen times the Unmaking's
-/// nominal spherical volume.
-const RADIUS: f64 = 224.0;
-const VERTICAL_RADIUS: f64 = 136.0;
-const SHELL: f64 = 16.0;
-const MIN_DISTANCE: f64 = RADIUS + 30.0;
-const CHARGE: f64 = 6.2;
-const FLASH: f64 = 2.4;
-const LIFETIME: f64 = 34.0;
-const CHUNKS_PER_TICK: usize = 10;
+/// A 360-block horizontal radius and 216-block vertical semi-axis: roughly
+/// seventy-five times the nominal volume of Unmaking's 72-block sphere.
+const RADIUS: f64 = 360.0;
+const VERTICAL_RADIUS: f64 = 216.0;
+const SHELL: f64 = 22.0;
+const MIN_DISTANCE: f64 = RADIUS + 36.0;
+const CHARGE: f64 = 7.5;
+const FLASH: f64 = 2.8;
+const LIFETIME: f64 = 52.0;
+const CHUNKS_PER_TICK: usize = 8;
 
 struct Event {
     born: Instant,
@@ -182,15 +181,14 @@ fn chunk_edit(game: &Game<'_>, centre: DVec3, [chunk_x, chunk_z]: [i32; 2]) -> N
 
 fn detonate(game: &mut Game<'_>, event: &mut Event) {
     event.detonated = true;
-    if game.integrated.is_none() {
-        return;
-    }
-
-    event.chunks = if game.ui.rules.bool("mob_griefing") {
-        queue_chunks(event.centre)
-    } else {
-        Vec::new()
-    };
+    // This hook runs only on the built-in server (see server.rs). The client
+    // integration handle is not meaningful here; checking it used to skip the
+    // entire edit queue. This ability deliberately overrides mob_griefing.
+    event.chunks = queue_chunks(event.centre);
+    log::info!(
+        "Starwyrm: The Pale Engine is deleting a 720-block-wide region across {} chunks",
+        event.chunks.len()
+    );
 
     let source = super::explosion::ExplosionSource::default();
     let c = event.centre;
@@ -218,8 +216,8 @@ fn tick_event(game: &mut Game<'_>, event: &mut Event) {
     let age = event.born.elapsed().as_secs_f64();
     let c = event.centre;
 
-    // The attraction intensifies as the final six seconds approach.
-    if game.integrated.is_some() && age < CHARGE + 1.0 {
+    // The attraction intensifies through the final 7.5-second wind-up.
+    if age < CHARGE + 1.0 {
         let strength = 0.035 + 0.20 * (age / CHARGE).clamp(0.0, 1.0);
         for mob in &mut game.mobs {
             let mob_position = DVec3::new(mob.position.x, mob.position.y, mob.position.z);
@@ -239,22 +237,18 @@ fn tick_event(game: &mut Game<'_>, event: &mut Event) {
         detonate(game, event);
     }
 
-    if event.detonated && game.integrated.is_some() {
-        if !game.ui.rules.bool("mob_griefing") {
-            event.chunks.clear();
-        } else {
-            let dimension = game.dim.id().to_owned();
-            for _ in 0..CHUNKS_PER_TICK {
-                let Some(chunk) = event.chunks.pop() else {
-                    break;
-                };
-                let edit = chunk_edit(game, c, chunk);
-                if edit.runs.is_empty() {
-                    continue;
-                }
-                if let Err(error) = game.native_edit_blocks(&dimension, &edit) {
-                    log::warn!("Starwyrm: a Pale Engine chunk could not be erased: {error}");
-                }
+    if event.detonated {
+        let dimension = game.dim.id().to_owned();
+        for _ in 0..CHUNKS_PER_TICK {
+            let Some(chunk) = event.chunks.pop() else {
+                break;
+            };
+            let edit = chunk_edit(game, c, chunk);
+            if edit.runs.is_empty() {
+                continue;
+            }
+            if let Err(error) = game.native_edit_blocks(&dimension, &edit) {
+                log::warn!("Starwyrm: a Pale Engine chunk could not be erased: {error}");
             }
         }
     }
@@ -266,10 +260,10 @@ impl Ability for PaleEngine {
     const INFO: AbilityInfo = AbilityInfo::new(
         "pale-engine",
         "The Pale Engine",
-        "A 448-block event horizon. The world is only fuel.",
+        "A 720-block reality shear. The world is only fuel.",
         IconStyle::custom(
-            Rgb::new(0.10, 0.95, 1.0),
-            Rgb::new(1.0, 0.08, 0.52),
+            Rgb::new(0.98, 0.86, 0.72),
+            Rgb::new(0.96, 0.035, 0.012),
         ),
     );
 
@@ -321,9 +315,9 @@ impl Ability for PaleEngine {
             chunks: Vec::new(),
         }));
         game.send_overlay_message(Text::literal(if game.integrated.is_some() {
-            "A singularity is forming. You have 6.2 seconds. RUN."
+            "THE PALE ENGINE IS CHARGING. 7.5 SECONDS. TERRAIN DELETION ENABLED. RUN."
         } else {
-            "A singularity is forming. Visual-only on a remote server. RUN."
+            "THE PALE ENGINE IS CHARGING. REMOTE CLIENT: VISUAL ONLY; SERVER-SIDE WORLD EDITS ARE REQUIRED. RUN."
         }));
         true
     }
@@ -434,21 +428,14 @@ fn noise3(p: vec3<f32>) -> f32 {
     return mix(mix(a, b, f.y), mix(c, d, f.y), f.z);
 }
 
-fn fbm(p: vec3<f32>) -> f32 {
-    var q = p;
-    var value = 0.0;
-    var weight = 0.5;
-    for (var i = 0; i < 5; i++) {
-        value += noise3(q) * weight;
-        q = q * 2.03 + vec3<f32>(13.1, 7.7, 19.3);
-        weight *= 0.5;
-    }
-    return value;
+fn signal(t: f32) -> vec3<f32> {
+    // Bone-white, furnace amber and surgical red. Deliberately not a rainbow.
+    let pulse = 0.5 + 0.5 * cos(t * 6.28318);
+    return mix(vec3<f32>(1.15, 0.92, 0.72), vec3<f32>(1.35, 0.055, 0.028), pulse);
 }
 
-// A deliberately alien palette: cyan plasma -> ultraviolet -> hot magenta.
-fn spectrum(t: f32) -> vec3<f32> {
-    return 0.52 + 0.48 * cos(6.28318 * (vec3<f32>(0.0, 0.31, 0.68) + t));
+fn line(distance: f32, width: f32) -> f32 {
+    return exp(-abs(distance) * width);
 }
 
 fn ray_sphere(dir: vec3<f32>, centre: vec3<f32>, radius: f32) -> f32 {
@@ -462,10 +449,12 @@ fn ray_sphere(dir: vec3<f32>, centre: vec3<f32>, radius: f32) -> f32 {
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = pos.xy / fx.screen.xy;
     let size = fx.screen.zw;
-    let raw = textureLoad(depth, vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0)), 0);
+    let pixel = vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0));
+    let raw = textureLoad(depth, pixel, 0);
     let ray = normalize(unproject(uv, 0.5));
     let surface = select(10000.0, length(unproject(uv, max(raw, 0.000001))), raw > 0.0);
     let world = ray * surface;
+
     let age = fx.data[0].x;
     let intensity = fx.data[0].y;
     let stage = fx.data[0].z;
@@ -475,209 +464,215 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let flash_time = fx.data[1].z;
     let centre = fx.points[0].xyz;
     let caster = fx.points[1].xyz;
-    let along = dot(centre, ray);
-    let closest = ray * max(along, 0.0);
+
+    let along = max(dot(centre, ray), 0.0);
+    let closest = ray * along;
     let miss = length(closest - centre);
     let centre_distance = max(length(centre), 0.001);
-    let centre_dir = centre / centre_distance;
-    let angular = acos(clamp(dot(ray, centre_dir), -1.0, 1.0));
+    let angular = acos(clamp(dot(ray, centre / centre_distance), -1.0, 1.0));
     let aspect = fx.screen.x / max(fx.screen.y, 1.0);
     let screen = (uv - vec2<f32>(0.5)) * vec2<f32>(aspect, 1.0);
-    let screen_radius = length(screen);
+    let vignette = smoothstep(0.22, 1.02, length(screen));
+    let clock = age;
+    let beat = 0.5 + 0.5 * sin(clock * 5.2);
+    let charge = smoothstep(0.0, charge_time, clock);
+    let after = max(clock - charge_time, 0.0);
+    let event_horizon = 10.0 + charge * 9.0;
 
     var light = vec3<f32>(0.0);
     var dim = 0.0;
-    let time = age;
-    let charge = select(0.0, smoothstep(0.0, charge_time, time), stage == 1.0);
-    let impact = select(0.0, 1.0, stage == 2.0);
-    let aftermath = select(0.0, intensity, stage == 3.0);
-    let horizon = 7.0 + 8.0 * charge + 2.0 * impact;
-    let halo = exp(-abs(miss - horizon * 1.58) * 0.22);
-    let corona = exp(-abs(miss - horizon * 2.45) * 0.075);
 
-    // ---------------------------------------------------------------------
-    // PRE: depth-aware world-space singularity, accretion disk and debris.
-    // ---------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // PRE: the Engine is a reality-shear machine, not a coloured black hole.
+    // A black spindle, a precision cage, a white-hot cutting ring, and a
+    // vertical fault line build around the doomed coordinate.
+    // ------------------------------------------------------------------
     if (stage > 0.0) {
-        let horizon_hit = ray_sphere(ray, centre, horizon);
-        if (horizon_hit > 0.0 && horizon_hit < surface) {
-            light = vec3<f32>(0.0);
+        let core_hit = ray_sphere(ray, centre, event_horizon);
+        if (core_hit > 0.0 && core_hit < surface) {
             dim = 1.0;
+            light = vec3<f32>(0.0);
         }
 
-        // The disk is intersected as a tilted plane, then shaded with several
-        // independently animated turbulence scales and relativistic bands.
-        let axis = normalize(vec3<f32>(0.21, 1.0, 0.16));
-        let denominator = dot(ray, axis);
-        if (abs(denominator) > 0.001) {
-            let disk_t = dot(centre, axis) / denominator;
-            if (disk_t > 0.0 && disk_t < surface) {
-                let q = ray * disk_t - centre;
-                let radial = length(q - axis * dot(q, axis));
-                let a = atan2(q.z, q.x);
-                let inner = horizon * 1.42;
-                let outer = 78.0 + charge * 26.0 + impact * 20.0;
-                let in_disk = smoothstep(inner, inner + 5.0, radial)
-                    * (1.0 - smoothstep(outer - 9.0, outer + 2.0, radial));
-                let turbulence = fbm(q * 0.105 + vec3<f32>(0.0, time * 0.42, -time * 0.27));
-                let filaments = pow(max(0.0, 0.5 + 0.5 * sin(a * 31.0 - time * 7.5 + turbulence * 9.0)), 7.0);
-                let orbit = a - time * (8.5 / max(radial * 0.045, 0.45));
-                let bands = pow(max(0.0, 0.5 + 0.5 * sin(orbit * 13.0 + turbulence * 12.0)), 5.0);
-                let density = in_disk * (0.14 + turbulence * 0.75 + filaments * 0.8 + bands * 0.65);
-                let heat = clamp((radial - inner) / max(outer - inner, 1.0), 0.0, 1.0);
-                let hue = spectrum(0.14 + heat * 0.62 + turbulence * 0.16 + time * 0.018);
-                light += hue * density * (1.4 + impact * 2.0);
-                dim = max(dim, in_disk * 0.34);
+        let axis = normalize(vec3<f32>(0.035, 1.0, -0.025));
+        let denom = dot(ray, axis);
+        if (abs(denom) > 0.0005) {
+            let plane_t = dot(centre, axis) / denom;
+            if (plane_t > 0.0 && plane_t < surface) {
+                let rel = ray * plane_t - centre;
+                let radial = length(rel - axis * dot(rel, axis));
+                let theta = atan2(rel.z, rel.x);
+                let cage_outer = 72.0 + charge * 220.0;
+                let cage_inner = event_horizon * 1.55;
+                let cage = smoothstep(cage_inner, cage_inner + 4.0, radial)
+                    * (1.0 - smoothstep(cage_outer, cage_outer + 12.0, radial));
 
-                // A razor-thin white inner ring and a broken outer magnetic arc.
-                let inner_ring = exp(-abs(radial - inner * 1.12) * 0.42);
-                let arc = exp(-abs(radial - outer * 0.92) * 0.18)
-                    * step(0.42, fract(a * 2.7 + turbulence * 0.2));
-                light += vec3<f32>(0.75, 1.2, 1.7) * inner_ring * (0.5 + charge);
-                light += spectrum(0.78 + time * 0.025) * arc * (0.7 + impact * 1.5);
+                // Three independent, mechanically precise orbit tracks.
+                let ring_a = line(radial - (cage_inner + 14.0), 0.28);
+                let ring_b = line(radial - (cage_inner + 34.0 + beat * 3.0), 0.52);
+                let ring_c = line(radial - (cage_outer - 8.0), 0.13);
+                let gear = pow(max(0.0, 0.5 + 0.5 * sin(theta * 36.0 + clock * 4.0)), 12.0);
+                let spokes = pow(max(0.0, 0.5 + 0.5 * sin(theta * 12.0 - clock * 1.4)), 18.0);
+                let grid = 1.0 - smoothstep(0.025, 0.11, abs(fract(radial * 0.075 - clock * 0.035) - 0.5));
+                let cutting = ring_a * 0.8 + ring_b * 1.6 + ring_c * 0.65 + gear * 0.45 + spokes * 0.35;
+                let red = signal(0.83 + radial * 0.001 + clock * 0.015);
+                light += mix(vec3<f32>(0.72, 0.82, 0.9), red, 0.72) * cutting * cage * (0.55 + charge * 1.9);
+                light += vec3<f32>(1.3, 1.18, 0.94) * ring_b * (0.8 + charge * 2.0);
+                light += vec3<f32>(0.88, 0.025, 0.012) * grid * cage * 0.42;
+                dim = max(dim, cage * 0.12);
             }
         }
 
-        // Multi-frequency photon ring. The split bands create a chromatic
-        // fringe without requiring a scene-colour texture binding.
-        light += spectrum(0.52 + time * 0.022) * halo * (1.1 + charge * 2.0 + impact * 2.0);
-        light.r += exp(-abs(miss - horizon * 1.73 - 1.8) * 0.17) * 1.4;
-        light.g += exp(-abs(miss - horizon * 1.73) * 0.19) * 0.55;
-        light.b += exp(-abs(miss - horizon * 1.73 + 1.8) * 0.17) * 1.65;
-        light += vec3<f32>(0.2, 0.75, 1.4) * corona * 0.65;
+        // The vertical incision: an impossibly straight, pulsing white seam.
+        let blade_axis = normalize(vec3<f32>(0.008, 1.0, 0.012));
+        let blade_t = dot(centre, ray);
+        let blade_near = ray * max(blade_t, 0.0) - centre;
+        let blade_side = length(cross(blade_near, blade_axis));
+        let blade_height = abs(dot(blade_near, blade_axis));
+        let blade = line(blade_side - (1.2 + charge * 2.8), 3.0)
+            * (1.0 - smoothstep(170.0, 260.0, blade_height));
+        light += vec3<f32>(1.25, 1.03, 0.82) * blade * (0.35 + charge * 2.2);
 
-        // Volumetric matter is marched only through the event's visible sphere.
-        let cloud_radius = 86.0 + charge * 48.0;
+        // Black event horizon with a thin, surgical red-white edge.
+        let horizon_rim = line(miss - event_horizon, 0.34);
+        let inner_rim = line(miss - event_horizon * 1.19, 0.72);
+        light += vec3<f32>(1.5, 0.88, 0.62) * horizon_rim * (0.6 + charge * 2.0);
+        light += vec3<f32>(1.5, 0.035, 0.012) * inner_rim * (0.5 + charge);
+
+        // Fracture geometry projected onto actual visible terrain. Radial
+        // cracks are angular and blocky rather than soft procedural fog.
+        if (raw > 0.0) {
+            let rel = world - centre;
+            let flat = length(rel.xz);
+            let angle = atan2(rel.z, rel.x);
+            let wave_radius = 18.0 + after * 52.0;
+            let shock = line(flat - wave_radius, 0.22) * exp(-after * 0.07);
+            let crack_noise = noise3(rel * 0.055 + vec3<f32>(clock * 0.08, 0.0, -clock * 0.06));
+            let radial_teeth = abs(sin(angle * 17.0 + crack_noise * 3.0));
+            let crack = (1.0 - smoothstep(0.02, 0.09, radial_teeth))
+                * smoothstep(10.0, 50.0, flat)
+                * (1.0 - smoothstep(event_radius * 0.92, event_radius * 1.05, flat));
+            let checker = abs(fract(rel.x * 0.045) - 0.5) + abs(fract(rel.z * 0.045) - 0.5);
+            let grid_shear = (1.0 - smoothstep(0.035, 0.13, checker)) * charge;
+            light += vec3<f32>(1.5, 0.94, 0.73) * shock * (0.6 + charge * 0.9);
+            light += vec3<f32>(1.1, 0.025, 0.008) * crack * (0.18 + charge * 0.9);
+            light += vec3<f32>(0.72, 0.84, 0.95) * grid_shear * 0.12;
+            dim = max(dim, shock * 0.25 + crack * 0.12);
+        }
+
+        // A low-cost ash veil: eight samples, one value-noise lookup each.
+        // The previous version did 32 samples with multi-octave FBM per sample.
+        let cloud_radius = 105.0 + charge * 110.0;
         let cloud_along = dot(centre, ray);
         let cloud_h = cloud_along * cloud_along - dot(centre, centre) + cloud_radius * cloud_radius;
         if (cloud_h > 0.0 && cloud_along > 0.0) {
             let enter = max(cloud_along - sqrt(cloud_h), 0.0);
             let leave = min(cloud_along + sqrt(cloud_h), surface);
             if (leave > enter) {
-                let stride = (leave - enter) / 32.0;
+                let stride = (leave - enter) / 8.0;
                 var opacity = 0.0;
-                for (var i = 0; i < 32; i++) {
-                    if (opacity > 0.94) { break; }
+                for (var i = 0; i < 8; i++) {
                     let p = ray * (enter + (f32(i) + 0.5) * stride) - centre;
-                    let ellipsoid = vec3<f32>(p.x, p.y * event_radius / max(vertical_radius, 1.0), p.z);
-                    let r = length(ellipsoid);
-                    let n = fbm(p * 0.038 + vec3<f32>(time * 0.13, -time * 0.21, time * 0.08));
-                    let shell = exp(-abs(r - (35.0 + n * 34.0)) * 0.045);
-                    let tendril = pow(max(0.0, noise3(p * 0.09 + vec3<f32>(time * 0.4))), 3.0);
-                    let density = clamp((shell * (0.2 + n * 1.2) + tendril * 0.16) * stride * 0.024, 0.0, 0.24);
-                    let colour = spectrum(0.18 + n * 0.45 + time * 0.02) * (0.45 + n * 1.5);
-                    light += colour * density * (1.0 - opacity);
+                    let n = noise3(p * 0.021 + vec3<f32>(clock * 0.04, -clock * 0.025, clock * 0.018));
+                    let shell = line(length(p) - (62.0 + n * 82.0), 0.025);
+                    let density = clamp(shell * (0.025 + n * 0.045) * stride * 0.012, 0.0, 0.18);
+                    light += mix(vec3<f32>(0.12, 0.12, 0.14), vec3<f32>(0.8, 0.07, 0.025), n)
+                        * density * (1.0 - opacity);
                     opacity += density * (1.0 - opacity);
                 }
-                dim = max(dim, opacity * 0.55);
+                dim = max(dim, opacity * 0.34);
             }
         }
 
-        // Ninety-six hot fragments spiral into the horizon, each with a short
-        // luminous tail. They remain depth-tested against the actual scene.
-        for (var i = 0; i < 96; i++) {
+        // Sixteen sharp fragments. Kept analytic and cheap so the effect
+        // scales far better than the old 96-particle loop on every pixel.
+        for (var i = 0; i < 16; i++) {
             let n = f32(i);
-            let seed = hash3(vec3<f32>(n, 2.0, 7.0));
-            let life = fract(time * (0.11 + seed * 0.13) + hash3(vec3<f32>(n, 3.0, 9.0)));
-            let angle = seed * 6.28318 + life * 8.8 + time * (0.45 + seed);
-            let radial = horizon * 2.0 + (18.0 + 62.0 * seed) * (1.0 - life * life);
-            let at = centre + vec3<f32>(cos(angle) * radial, sin(angle * 1.7) * (4.0 + seed * 16.0), sin(angle) * radial);
+            let seed = hash3(vec3<f32>(n, 6.0, 2.0));
+            let orbit = clock * (0.45 + seed * 0.75) + seed * 6.28318;
+            let life = fract(clock * (0.12 + seed * 0.08) + seed * 0.37);
+            let radius = event_horizon * 2.0 + (36.0 + seed * 108.0) * (1.0 - life);
+            let at = centre + vec3<f32>(cos(orbit) * radius, sin(orbit * 1.6) * (8.0 + seed * 28.0), sin(orbit) * radius);
             let t = dot(at, ray);
             if (t > 0.0 && t < surface) {
                 let d = length(ray * t - at);
-                let size = 0.22 + (1.0 - life) * 0.55;
-                let glow = exp(-d * (3.0 / size));
-                let tail = exp(-length(ray * t - (at + vec3<f32>(-sin(angle), 0.0, cos(angle)) * 3.5)) * 0.8);
-                light += spectrum(seed + time * 0.04) * (glow * 2.1 + tail * 0.24) * (1.0 - life * 0.4);
+                let shard = exp(-d * (4.0 + seed * 3.0));
+                light += mix(vec3<f32>(1.15, 0.98, 0.82), vec3<f32>(1.2, 0.025, 0.01), seed)
+                    * shard * (0.7 + charge * 1.8);
             }
         }
 
-        // A fracturing ground ring and a climbing wall of ash at impact.
-        if (raw > 0.0) {
-            let flat = length((world - centre).xz);
-            let ground_ring = exp(-abs(flat - (24.0 + time * 36.0)) * 0.24);
-            let cracks = pow(max(0.0, noise3(world * 0.17 + vec3<f32>(time * 0.4))), 8.0);
-            light += spectrum(0.88 + time * 0.015) * ground_ring * (0.55 + cracks * 2.0);
-            light += vec3<f32>(0.6, 0.08, 0.24) * cracks * charge * 0.45;
-        }
-
-        // During the collapse a spherical shock-front races through the world.
+        // The shock front runs outward in shells, not a one-frame bloom pop.
         if (stage >= 2.0) {
-            let after_impact = max(time - charge_time, 0.0);
-            let wave_radius = 12.0 + after_impact * (event_radius / max(flash_time, 0.1));
-            let wave = exp(-abs(miss - wave_radius) * 0.075) * exp(-after_impact * 0.075);
-            light += spectrum(0.05 + after_impact * 0.035) * wave * (3.0 + impact * 2.5);
-            dim = max(dim, wave * 0.72);
+            let wave_radius = 20.0 + after * (event_radius / max(flash_time, 0.1));
+            let wave = line(miss - wave_radius, 0.095) * exp(-after * 0.055);
+            let second_wave = line(miss - wave_radius * 0.72, 0.15) * exp(-after * 0.09);
+            light += vec3<f32>(1.4, 0.98, 0.78) * wave * 2.3;
+            light += vec3<f32>(1.2, 0.025, 0.008) * second_wave * 1.1;
+            dim = max(dim, wave * 0.58);
         }
 
-        // Event-horizon shadow: the core is genuinely black, not merely tinted.
-        if (horizon_hit > 0.0 && horizon_hit < surface) {
+        // Keep the horizon truly black after drawing all rings and fragments.
+        if (core_hit > 0.0 && core_hit < surface) {
             light = vec3<f32>(0.0);
             dim = 1.0;
         }
     }
 
-    // ---------------------------------------------------------------------
-    // POST: full-screen grade, bloom-like halos, glitch, scanlines and grain.
-    // The engine exposes depth (not the scene-colour buffer) to SceneEffect,
-    // so the separated RGB fringes and analytic bloom are shader-built rather
-    // than a multi-texture blur of the already-rendered framebuffer.
-    // ---------------------------------------------------------------------
-    let target_glow = exp(-angular * (34.0 + intensity * 26.0));
-    let wide_bloom = exp(-angular * 7.0) * (0.18 + intensity * 0.35);
-    let radial_vignette = smoothstep(0.25, 1.04, screen_radius);
-    let pulse = 0.5 + 0.5 * sin(time * 7.0 + angular * 48.0);
-    let chroma_r = exp(-abs(angular - 0.018 - pulse * 0.003) * 170.0);
-    let chroma_b = exp(-abs(angular - 0.026 + pulse * 0.002) * 150.0);
-    light += vec3<f32>(1.4, 0.04, 0.02) * chroma_r * (0.12 + intensity * 0.5);
-    light += vec3<f32>(0.02, 0.22, 1.6) * chroma_b * (0.12 + intensity * 0.6);
-    light += spectrum(0.28 + time * 0.06) * (wide_bloom + target_glow * 0.28);
+    // ------------------------------------------------------------------
+    // POST COMPOSITE: analytic lens halos, restrained red/cyan fringe,
+    // stepped signal levels, scanline cadence, film grain and tearing.
+    // SceneEffect receives depth, not the scene-colour texture, so this is
+    // deliberately a composited treatment rather than a framebuffer blur.
+    // ------------------------------------------------------------------
+    let target_halo = exp(-angular * (34.0 + intensity * 22.0));
+    let broad_halo = exp(-angular * 7.0) * (0.08 + intensity * 0.22);
+    let chroma_r = line(angular - 0.021 - beat * 0.002, 135.0);
+    let chroma_c = line(angular - 0.027 + beat * 0.001, 150.0);
+    light += vec3<f32>(1.1, 0.018, 0.005) * chroma_r * (0.08 + intensity * 0.34);
+    light += vec3<f32>(0.02, 0.42, 0.62) * chroma_c * (0.05 + intensity * 0.18);
+    light += vec3<f32>(1.15, 0.66, 0.42) * (target_halo * 0.34 + broad_halo);
 
-    let scanline = 0.92 + 0.08 * sin(pos.y * 1.55 + time * 19.0);
-    let grain = hash3(vec3<f32>(floor(pos.xy), floor(time * 17.0)));
-    let tear_row = floor(pos.y / 5.0);
-    let tear = step(0.992, hash3(vec3<f32>(tear_row, floor(time * 8.0), 4.0)));
-    let tear_flash = tear * step(0.82, fract(pos.y * 0.013 + time * 0.7));
+    let grain = hash3(vec3<f32>(floor(pos.xy), floor(clock * 16.0)));
+    let scan = 0.965 + 0.035 * sin(pos.y * 1.35 + clock * 14.0);
+    let tear_row = floor(pos.y / 6.0);
+    let tear = step(0.994, hash3(vec3<f32>(tear_row, floor(clock * 7.0), 3.0)));
+    let tear_flash = tear * step(0.72, fract(pos.y * 0.011 + clock * 0.43));
 
     if (stage == 0.0) {
-        // Aiming view: a reticle, a thin horizon ring and a warning pulse.
-        let reticle = exp(-abs(angular - 0.023) * 250.0);
-        let crosshair = exp(-abs(angular - 0.004) * 680.0);
-        light += vec3<f32>(0.08, 1.0, 1.4) * (reticle * (0.5 + pulse) + crosshair * 0.45);
-        dim = max(dim, 0.08 + radial_vignette * 0.09);
+        let reticle = line(angular - 0.022, 240.0);
+        let inner = line(angular - 0.0045, 620.0);
+        let ticks = pow(max(0.0, 0.5 + 0.5 * sin(angular * 1200.0)), 18.0);
+        light += vec3<f32>(0.94, 0.045, 0.018) * (reticle + ticks * 0.22);
+        light += vec3<f32>(1.1, 0.98, 0.84) * inner * 0.55;
+        dim = max(dim, vignette * 0.08);
     } else if (stage == 1.0) {
-        let pressure = smoothstep(0.0, charge_time, time);
-        let radial_distortion = exp(-angular * 18.0) * pressure;
-        light += spectrum(0.42 + time * 0.04) * target_glow * (0.4 + pressure * 1.2);
-        light += vec3<f32>(0.12, 0.55, 0.9) * radial_distortion * 0.35;
-        dim = max(dim, 0.12 + pressure * 0.33 + radial_vignette * 0.18);
+        let pressure = smoothstep(0.0, charge_time, clock);
+        let lock_ring = line(angular - 0.013, 185.0) * pressure;
+        let pulse_ring = line(angular - (0.018 + beat * 0.002), 95.0) * pressure;
+        light += vec3<f32>(1.2, 0.86, 0.68) * lock_ring * (0.25 + pressure);
+        light += vec3<f32>(1.2, 0.018, 0.005) * pulse_ring * 0.8;
+        dim = max(dim, 0.09 + pressure * 0.22 + vignette * 0.1);
     } else if (stage == 2.0) {
-        let after = max(time - charge_time, 0.0);
-        let whiteout = exp(-after * 1.65);
-        let negative = smoothstep(0.0, 0.18, after) * (1.0 - smoothstep(0.4, 1.1, after));
-        light = mix(light, vec3<f32>(1.65, 1.8, 2.1), whiteout * 0.92);
-        light += spectrum(0.9 + after * 0.1) * (1.0 - smoothstep(0.0, flash_time, after)) * 2.0;
-        dim = max(dim, clamp(whiteout * 0.96 + negative * 0.45, 0.0, 1.0));
+        let whiteout = exp(-after * 1.25);
+        let invert = smoothstep(0.08, 0.2, after) * (1.0 - smoothstep(0.45, 1.25, after));
+        light = mix(light, vec3<f32>(1.8, 1.66, 1.42), whiteout * 0.91);
+        light += vec3<f32>(1.2, 0.025, 0.006) * (1.0 - smoothstep(0.0, flash_time, after)) * 1.3;
+        dim = max(dim, clamp(whiteout * 0.94 + invert * 0.32, 0.0, 1.0));
     } else {
-        let decay = clamp(aftermath, 0.0, 1.0);
-        let chromatic_grade = spectrum(0.63 + time * 0.012);
-        let lum = clamp(dot(max(light, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722)) * 0.22, 0.0, 1.0);
-        let levels = mix(18.0, 4.0, 0.72 * decay);
-        let poster = floor(lum * levels) / levels;
-        let poster_colour = chromatic_grade * (0.08 + poster * 2.0);
-        light = mix(light, poster_colour, 0.16 + decay * 0.36);
-        light += chromatic_grade * tear_flash * 0.95;
-        light += (grain - 0.5) * vec3<f32>(0.07, 0.04, 0.1) * decay;
-        light *= scanline;
-        dim = max(dim, 0.16 + radial_vignette * 0.2 + decay * 0.11);
+        let decay = clamp(intensity, 0.0, 1.0);
+        let levels = mix(20.0, 5.0, decay * 0.78);
+        let quantized = floor(clamp(light, vec3<f32>(0.0), vec3<f32>(3.0)) * levels) / levels;
+        light = mix(light, quantized, 0.22 + decay * 0.36);
+        light += vec3<f32>(0.85, 0.035, 0.012) * tear_flash * 0.78;
+        light += (grain - 0.5) * vec3<f32>(0.055, 0.026, 0.018) * decay;
+        light *= scan;
+        dim = max(dim, 0.12 + vignette * 0.18 + decay * 0.08);
     }
 
-    // A final chromatic iris closes around the implosion's vanishing point.
-    let iris = exp(-abs(angular - (0.035 + 0.003 * pulse)) * 95.0);
-    let caster_angle = acos(clamp(dot(ray, normalize(caster + vec3<f32>(0.0, 0.001, 0.0))), -1.0, 1.0));
-    let ward = exp(-abs(caster_angle - 0.017) * 125.0);
-    light += vec3<f32>(0.18, 0.65, 1.0) * iris * (0.08 + intensity * 0.5);
-    light += vec3<f32>(0.04, 0.48, 0.92) * ward * (0.06 + intensity * 0.16);
+    // A final iris and a tight cyan counter-fringe make the cut feel optical.
+    let iris = line(angular - (0.034 + beat * 0.002), 90.0);
+    light += vec3<f32>(0.74, 0.93, 1.1) * iris * (0.05 + intensity * 0.18);
     dim = clamp(dim, 0.0, 1.0);
     return vec4<f32>(max(light, vec3<f32>(0.0)), dim);
 }
