@@ -94,12 +94,6 @@ bindings = [
 ]
 
 [[module]]
-id = "ability-pale-engine"
-file = "crates/horizon-client/src/game.rs"
-name = "starwyrm_ability_pale_engine"
-source = "abilities/pale_engine.rs"
-
-[[module]]
 id = "ability-echo-chamber"
 file = "crates/horizon-client/src/game.rs"
 name = "starwyrm_ability_echo_chamber"
