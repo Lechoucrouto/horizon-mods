@@ -8,4 +8,5 @@ pub static REGISTRY: AbilityRegistry = AbilityRegistry::new(&[
     AbilityRegistration::of::<super::starwyrm_ability_moonfall::Moonfall>(),
     AbilityRegistration::of::<super::starwyrm_ability_unmaking::Unmaking>(),
     AbilityRegistration::of::<super::starwyrm_ability_pale_engine::PaleEngine>(),
+    AbilityRegistration::of::<super::starwyrm_ability_echo_chamber::EchoChamber>(),
 ]);
