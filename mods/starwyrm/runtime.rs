@@ -8,6 +8,7 @@ use horizon_client::text::Text;
 use horizon_os::time::Instant;
 use std::sync::Mutex;
 use winit::keyboard::KeyCode;
+use super::starwyrm_api::{EffectBuilder, MAX_ABILITIES};
 
 /// Spine segments; the shader has the same.
 const SPINE: usize = 40;
@@ -246,6 +247,7 @@ fn crater(centre: [f64; 3], (radius, depth, height): (f64, f64, f64)) -> Vec<Cel
 /// The built-in server's side: a real explosion where the supernova went off,
 /// then a crater spreading out from it over a second or so.
 pub(super) fn server_tick(game: &mut Game<'_>) {
+    super::starwyrm_abilities::REGISTRY.on_server_tick(game);
     hole_tick(game);
     burn_tick(game);
     moon_tick(game);
@@ -391,15 +393,8 @@ fn wyrm_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
 /// The ability menu: where each orb hangs, from the eye.
 struct Menu {
     opened: Instant,
-    orbs: [glam::DVec3; ABILITIES.len()],
+    orbs: Vec<glam::DVec3>,
 }
-const ABILITIES: [(&str, &str); 5] = [
-    ("Starwyrm", "A dragon of night sky. U: supernova"),
-    ("Singularity", "A black hole that eats the land"),
-    ("Constellation", "Draw with stars, then set them alight"),
-    ("Moonfall", "Bring down the moon. Stand well back"),
-    ("The Unmaking", "Erase a piece of the world. Run"),
-];
 
 /// Seconds a black hole feeds before it collapses, and the collapse.
 const FEED: f64 = 14.0;
@@ -444,8 +439,8 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
     if game.screen != Screen::Playing {
         return;
     }
-    if key == KeyCode::KeyU {
-        wyrm_key(game, key);
+    if super::starwyrm_abilities::REGISTRY.on_key(game, key) {
+        return;
     }
     if key != KeyCode::KeyB {
         return;
@@ -477,11 +472,15 @@ pub(super) fn key(game: &mut Game<'_>, key: KeyCode) {
     let Some((_, _, flat)) = gaze(game) else {
         return;
     };
+    let count = super::starwyrm_abilities::REGISTRY.entries().len();
+    if count == 0 || count > MAX_ABILITIES {
+        return;
+    }
     let side = glam::DVec3::new(-flat.z, 0.0, flat.x);
-    let orbs = std::array::from_fn(|i| {
-        let across = (i as f64 - (ABILITIES.len() - 1) as f64 / 2.0) * 0.34;
+    let orbs = (0..count).map(|i| {
+        let across = (i as f64 - (count - 1) as f64 / 2.0) * 0.34;
         (flat + side * across + glam::DVec3::Y * 0.08).normalize()
-    });
+    }).collect();
     *menu = Some(Menu {
         opened: Instant::now(),
         orbs,
@@ -493,6 +492,9 @@ pub(super) fn click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
     let mut menu = lock(&MENU);
     let Some(open) = menu.as_ref() else {
         drop(menu);
+        if super::starwyrm_abilities::REGISTRY.on_click(game, left, pressed) {
+            return true;
+        }
         return placing_click(game, left, pressed);
     };
     if !pressed {
@@ -510,22 +512,7 @@ pub(super) fn click(game: &mut Game<'_>, left: bool, pressed: bool) -> bool {
     };
     *menu = None;
     drop(menu);
-    match picked {
-        0 => wyrm_key(game, KeyCode::KeyB),
-        1 | 3 | 4 => {
-            *lock(&AIM) = Some(picked);
-            game.send_overlay_message(Text::literal("Left-click: place it. Right-click: cancel"));
-        }
-        _ => {
-            *lock(&SKY) = Some(Sky {
-                stars: Vec::new(),
-                lit: None,
-            });
-            game.send_overlay_message(Text::literal(
-                "Left-click: pin a star. Right-click: ignite",
-            ));
-        }
-    }
+    super::starwyrm_abilities::REGISTRY.activate(picked, game);
     true
 }
 
@@ -625,6 +612,42 @@ static SKY: Mutex<Option<Sky>> = Mutex::new(None);
 /// Constellations for the built-in server to burn in, and the one burning.
 static BURNS: Mutex<Vec<Vec<[f64; 3]>>> = Mutex::new(Vec::new());
 static BURNING: Mutex<Option<Burn>> = Mutex::new(None);
+
+/// Entry points used by the built-in ability modules. Keeping the existing
+/// mechanics here lets the public ability types stay small and declarative.
+pub(super) fn activate_wyrm(game: &mut Game<'_>) {
+    wyrm_key(game, KeyCode::KeyB);
+}
+
+pub(super) fn wyrm_is_active() -> bool {
+    lock(&WYRM).is_some()
+}
+
+pub(super) fn use_wyrm_key(game: &mut Game<'_>, key: KeyCode) {
+    wyrm_key(game, key);
+}
+
+pub(super) fn select_singularity(game: &mut Game<'_>) {
+    select_targeting(game, 1);
+}
+
+pub(super) fn select_constellation(game: &mut Game<'_>) {
+    *lock(&SKY) = Some(Sky { stars: Vec::new(), lit: None });
+    game.send_overlay_message(Text::literal("Left-click: pin a star. Right-click: ignite"));
+}
+
+pub(super) fn select_moonfall(game: &mut Game<'_>) {
+    select_targeting(game, 3);
+}
+
+pub(super) fn select_unmaking(game: &mut Game<'_>) {
+    select_targeting(game, 4);
+}
+
+fn select_targeting(game: &mut Game<'_>, what: usize) {
+    *lock(&AIM) = Some(what);
+    game.send_overlay_message(Text::literal("Left-click: place it. Right-click: cancel"));
+}
 
 struct Burn {
     /// `(distance along the lines, block, charred)`, the farthest first.
@@ -1119,7 +1142,8 @@ fn menu_effect(game: &mut Game<'_>, batch: &mut HudBatch) -> Option<SceneEffect>
     let guard = lock(&MENU);
     let menu = guard.as_ref()?;
     let over = hovered(menu, look);
-    for (i, (name, about)) in ABILITIES.iter().enumerate() {
+    let entries = super::starwyrm_abilities::REGISTRY.entries();
+    for (i, entry) in entries.iter().enumerate() {
         let at = eye + menu.orbs[i] * 10.0 - glam::DVec3::Y * 2.0;
         let Some([x, y]) = game.native_project(at.to_array()) else {
             continue;
@@ -1129,6 +1153,8 @@ fn menu_effect(game: &mut Game<'_>, batch: &mut HudBatch) -> Option<SceneEffect>
         } else {
             rgba(40, 40, 60, 255)
         };
+        let name = entry.info.name;
+        let about = entry.info.subtitle;
         let lines: &[&str] = if over == Some(i) {
             &[name, about]
         } else {
@@ -1141,15 +1167,21 @@ fn menu_effect(game: &mut Game<'_>, batch: &mut HudBatch) -> Option<SceneEffect>
             batch.text_styled(&game.gui.atlas, &text, x, y, color, false);
         }
     }
-    let mut data = [0.0; 16];
-    data[0] = menu.opened.elapsed().as_secs_f32();
-    data[8] = 1.0;
-    data[9] = over.map_or(-1.0, |i| i as f32);
-    Some(SceneEffect {
-        shader: SHADER,
-        data,
-        points: menu.orbs.iter().map(|o| (eye + *o * 10.0, 0.0)).collect(),
-    })
+    let mut points = vec![(glam::DVec3::ZERO, 0.0); MAX_ABILITIES * 3];
+    for (i, entry) in entries.iter().enumerate() {
+        points[i] = (eye + menu.orbs[i] * 10.0, entry.info.icon.shape as u8 as f32);
+        points[MAX_ABILITIES + i] = (entry.info.icon.primary.to_vec3(), 0.0);
+        points[MAX_ABILITIES * 2 + i] = (entry.info.icon.secondary.to_vec3(), 0.0);
+    }
+    Some(
+        EffectBuilder::new(SHADER)
+            .data(0, menu.opened.elapsed().as_secs_f32())
+            .data(8, 1.0)
+            .data(9, over.map_or(-1.0, |i| i as f32))
+            .data(10, entries.len() as f32)
+            .points(points)
+            .build(),
+    )
 }
 
 fn hole_effect(game: &mut Game<'_>) -> Option<SceneEffect> {
@@ -1266,7 +1298,9 @@ pub(super) fn frame(game: &mut Game<'_>, batch: &mut HudBatch) {
     let sky = sky_effect(game);
     let moon = moon_effect(game);
     let unmaking = unmaking_effect(game);
-    let effect = menu_effect(game, batch)
+    let menu = menu_effect(game, batch);
+    let custom = super::starwyrm_abilities::REGISTRY.on_frame(game, batch);
+    let effect = menu.or(custom)
         .or(aim)
         .or(unmaking)
         .or(moon)
@@ -1323,6 +1357,22 @@ fn noise(p: vec3<f32>) -> f32 {
 fn nebula(t: f32) -> vec3<f32> {
     return 0.55 + 0.45 * cos(6.28318 * (vec3<f32>(0.0, 0.33, 0.62) + t));
 }
+
+// Shared primitives for selection-menu icon shaders. New icons can compose
+// these instead of reimplementing rings, star silhouettes, and soft glows.
+fn icon_ring(radius: f32, at: f32, width: f32) -> f32 {
+    return exp(-abs(radius - at) / max(width, 0.0001));
+}
+fn icon_glow(distance: f32, falloff: f32) -> f32 {
+    return exp(-abs(distance) * max(falloff, 0.0));
+}
+fn icon_star(q: vec2<f32>, points: f32, inner: f32, outer: f32) -> f32 {
+    let angle = atan2(q.y, q.x);
+    let sector = abs(fract(angle / 6.28318 * points + 0.5) - 0.5) * 2.0;
+    let radius = mix(outer, inner, sector);
+    return 1.0 - smoothstep(0.0, 0.025, abs(length(q) - radius));
+}
+
 // Ray against a capsule, from the eye along `d`: the distance, or -1.
 fn hit_capsule(d: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) -> f32 {
     let ba = b - a;
@@ -1485,7 +1535,11 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
         let line = smoothstep(0.47, 0.5, max(f.x, f.y));
         colour -= vec3<f32>(0.16, 0.14, 0.08) * line * exp(-length(at.xz) * 0.09);
     }
-    for (var i = 0; i < 5; i++) {
+    for (var i = 0; i < 8; i++) {
+        if (i >= i32(fx.data[2].z)) { break; }
+        let shape = i32(fx.points[i].w);
+        let primary = fx.points[8 + i].xyz;
+        let secondary = fx.points[16 + i].xyz;
         let c = normalize(fx.points[i].xyz);
         let side = normalize(cross(c, vec3<f32>(0.0, 1.0, 0.0)));
         let up = cross(side, c);
@@ -1547,6 +1601,18 @@ fn menu(pos: vec4<f32>, dir: vec3<f32>, surface: f32) -> vec4<f32> {
             orb += vec3<f32>(1.0, 0.6, 0.2) * halo * 1.3;
             if (q.y * 4.0 + q.x * 0.9 < 0.0 || shadow < 0.5) { orb += vec3<f32>(1.0, 0.72, 0.35) * disk * 1.3; }
         }
+        // Custom sigils use a generic star-and-ring design. Existing built-in
+        // silhouettes remain index-stable, so their artwork stays unchanged.
+        if (shape == 5) {
+            let cloud = noise(vec3<f32>(q * 3.0, age * 0.25));
+            let star = icon_star(q, 5.0, 0.28, 0.78);
+            let ring = icon_ring(r, 0.62, 0.035);
+            orb = primary * (0.18 + cloud * 0.22)
+                + secondary * (star * 0.7 + ring * 0.45);
+            orb += secondary * icon_glow(r - 0.78, 8.0) * 0.16;
+        }
+        let tint = mix(primary, secondary, clamp(q.y * 0.5 + 0.5, 0.0, 1.0));
+        orb = orb * 0.86 + tint * 0.14;
         colour = mix(colour, orb, inside * pop);
         let rim = exp(-abs(r - 1.0) * 28.0) + select(0.0, exp(-abs(r - 1.2 - 0.03 * sin(age * 6.0)) * 30.0), over == i);
         colour = mix(colour, vec3<f32>(0.45, 0.15, 0.8), clamp(rim, 0.0, 1.0) * pop);
