@@ -4,6 +4,8 @@ site/catalog.json for the game's mods browser. A mod that fails is left out."""
 import hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
+from assemble import assemble
+
 root = Path(__file__).resolve().parent
 horizon = Path(os.environ.get("HORIZON", root / "horizon")).resolve()
 mixins = os.environ.get("MIXINS", "horizon-mixins")
@@ -26,7 +28,8 @@ for mod in sorted(p for p in (root / "mods").iterdir() if p.is_dir()):
             raise ValueError("folder names are lower-case letters, digits and hyphens")
         info = json.loads((mod / "mod.json").read_text())
         only, stage, dist = work / "only", work / "stage", site / mod.name
-        key = hashlib.sha256(game.encode() + Path(__file__).read_bytes())
+        key = hashlib.sha256(game.encode() + Path(__file__).read_bytes()
+                             + (root / "assemble.py").read_bytes())
         for file in sorted(p for p in mod.rglob("*") if p.is_file()):
             key.update(file.relative_to(root).as_posix().encode() + b"\0" + file.read_bytes())
         kept = built / key.hexdigest()
@@ -39,6 +42,7 @@ for mod in sorted(p for p in (root / "mods").iterdir() if p.is_dir()):
             continue
         shutil.rmtree(only, ignore_errors=True)
         shutil.copytree(mod, only / mod.name)
+        assemble(only / mod.name)
         subprocess.run([mixins, "apply", "--workspace", str(horizon), "--mods", str(only),
                         "--out", str(stage)], check=True)
         env = dict(os.environ, BUNDLE="0", DIST=str(dist), CARGO_TARGET_DIR=str(work / "target"))

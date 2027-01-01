@@ -1,145 +1,89 @@
-# Adding Starwyrm abilities
+# Making an ability
 
-Starwyrm's ability system is deliberately small: every ability is a Rust type
-that implements `starwyrm_api::Ability`, and the central registry handles
-selection, input, rendering, and server ticks. Existing abilities are useful
-examples in `abilities/`.
+An ability is two files in `src/abilities/` (next to this guide), named alike (lower case, digits,
+underscores):
 
-## 1. Create an ability file
+    sunburst.rs     what it does
+    sunburst.wgsl   what it looks like, and its menu icon
 
-Create `mods/starwyrm/abilities/your_ability.rs`:
+Nothing else needs editing: it appears in the B menu on the next build. Start
+by copying `_template.rs` and `_template.wgsl`.
 
-```rust
-use super::starwyrm_api::{Ability, AbilityInfo, EffectBuilder, IconStyle};
-use super::Game;
-use winit::keyboard::KeyCode;
+## The Rust side
 
-pub struct YourAbility;
+`pub struct Def;` implements `Ability`:
 
-impl Ability for YourAbility {
-    const INFO: AbilityInfo = AbilityInfo::new(
-        "your-ability",                 // Stable, unique id
-        "Your Ability",                 // Selection title
-        "A short description of it",   // Subtitle shown when hovered
-        IconStyle::custom(
-            super::starwyrm_api::Rgb::new(0.25, 0.7, 1.0),
-            super::starwyrm_api::Rgb::new(0.9, 0.35, 1.0),
-        ),
-    );
+| Method | What it's for |
+|---|---|
+| `info` | Name, subtitle and `order` in the menu (required) |
+| `aim` | `Aim::Now` (default) or `Aim::Ground { least, reach, ghost, height }` for a placement marker |
+| `cast` | Start it; returns your `Running` value (required) |
 
-    fn on_activate(game: &mut Game<'_>) {
-        game.send_overlay_message(horizon_client::text::Text::literal(
-            "Your ability is ready",
-        ));
-    }
+Your `Running` type holds the state of one cast:
 
-    fn on_key(_game: &mut Game<'_>, key: KeyCode) -> bool {
-        // Return true only when this ability consumed the key.
-        key == KeyCode::KeyV
-    }
+| Method | What it's for |
+|---|---|
+| `frame` | Every drawn frame. Return `Show(visual)`, `Idle` or `Done` (required) |
+| `click` | Mouse buttons while it runs; return `true` to stop the game using them |
+| `key` | Keys other than B |
+| `stop` | B was pressed; return `true` if you handled it, `false` to open the menu |
 
-    fn on_frame(game: &mut Game<'_>, _batch: &mut horizon_client::hud::HudBatch)
-        -> Option<horizon_client::gfx::effect::SceneEffect>
-    {
-        let position = game.player.as_ref()?.position;
-        let centre = glam::DVec3::new(position.x, position.y + 2.0, position.z);
-        let age = super::starwyrm_api::visual::pulse(1.0, 3.0);
-        Some(
-            EffectBuilder::new(YOUR_SHADER)
-                .data(0, age)
-                .point(centre, 0.0)
-                .build(),
-        )
-    }
-}
-```
+Defaults for the last three do nothing. Only one cast of each ability runs at a
+time. The newest one with something to show is the one drawn.
 
-You only need `on_activate`. Override `on_key`, `on_click`, `on_frame`, or
-`on_server_tick` when the ability needs those lifecycle events. Return `true`
-from `on_key`/`on_click` when the event is consumed. A frame hook may return a
-`SceneEffect`; return `None` when it has nothing to draw.
+`ctx` gives: `feet`, `eye`, `look`, `flat`, `looked_at(reach)`,
+`aimed_ground(least)`, `say(message)`, `singleplayer()`.
 
-## 2. Register the source as a support module
+## Changing the world
 
-The mixin build treats each `[[module]]` source as a sibling Rust module in
-`horizon_client::game`. Add a unique module entry to
-`mods/starwyrm/horizon-mixin.toml`:
+`world::run(task)` hands a task to the built-in server (singleplayer only; on a
+server it does nothing). Ready made:
 
-```toml
-[[module]]
-id = "ability-your-ability"
-file = "crates/horizon-client/src/game.rs"
-name = "starwyrm_ability_your_ability"
-source = "abilities/your_ability.rs"
-```
+- `world::Blasts(centre, vec![(offset, power)])`: explosions.
+- `world::Crater::new(centre, radius, depth, height, lava)`: a crater that
+  spreads outward. `lava` is the share of the depth above which it stays dry;
+  1.0 for no lava.
 
-Use the generated module name consistently; the file itself is not declared
-with `mod your_ability`.
+Or implement `world::Task`. Its `tick` runs 20 times a second and returns
+`false` when done. The `World` it gets has `griefing`, `explode`, `pull_mobs`,
+`is_air`, `is`, `unbreakable`, `set` (one block) and `fill` (many at once; use
+it for anything over a few thousand). Check `griefing()` before breaking blocks.
 
-## 3. Add it to the registry
+To tell a task something later (as the Singularity does when it collapses),
+share an `Arc<AtomicBool>` with it.
 
-Open `mods/starwyrm/abilities/registry.rs` and append your registration in the
-order you want it to appear in the selection menu:
+## The shader side
 
-```rust
-AbilityRegistration::of::<super::starwyrm_ability_your_ability::YourAbility>(),
-```
+Write two functions, prefixed with the file's name:
 
-The menu supports up to `MAX_ABILITIES` (currently eight) entries. The registry
-checks this limit at compile time. Keep ability IDs unique. Registry order
-controls the menu order; built-in targeting uses named ability entry points.
+    fn sunburst_scene(s: Scene) -> vec4<f32>      // rgb added, a darkens
+    fn sunburst_icon(q: vec2<f32>, t: f32) -> vec3<f32>
 
-## 4. Selection icons
+`Visual::new(values, points)` on the Rust side becomes `value(0..12)` and
+`point(i)` (already relative to the eye; at most 48 points).
 
-The five stock silhouettes stay tied to the original five menu slots, so keep
-the built-in registrations in their current order. New abilities can use
-`IconStyle::custom(primary, secondary)` in any slot; it uses a generic,
-animated star-and-ring sigil. Both palette colours are linear RGB values in the
-0–1 range.
+`Scene` has `pos`, `dir`, `surface` (distance to the world, 10000 for sky) and
+`sky`. Helpers, in `src/api/prelude.wgsl`:
 
-The menu shader in `runtime.rs` exposes reusable WGSL functions:
+- Effects: `glow_at`, `beam`, `ground_ring`, `ground_cracks`, `shockwave`,
+  `fireball`, `sparks`, `starfield`, `surface_point`
+- Maths: `hash`, `noise`, `fbm`, `cracks`, `nebula`, `hit_capsule`,
+  `hit_triangle`, `pass_distance`, `unproject`
+- Icons: `icon_disc`, `icon_ring`, `icon_glow`, `icon_line`, `icon_star`,
+  `icon_swirl`
 
-- `icon_ring(radius, at, width)` draws a soft ring.
-- `icon_glow(distance, falloff)` creates an exponential glow.
-- `icon_star(q, points, inner, outer)` creates a radial star silhouette.
+## Rules that will save you a build
 
-To add a new silhouette, add an `IconShape` variant in `api.rs`, then add a
-matching `shape == N` branch in the `menu()` WGSL function. The shader receives
-the shape ID in `fx.points[i].w`, the primary colour in
-`fx.points[MAX_ABILITIES + i].xyz`, and the secondary colour in
-`fx.points[MAX_ABILITIES * 2 + i].xyz`.
+- All abilities' shaders become one. Give your own functions and constants
+  names no other ability uses (prefix them).
+- WGSL reserves ordinary words such as `from`, `target`, `filter` and `self`.
+- A shader error isn't caught by the build: it shows only in the browser
+  console (F12), and then no ability draws.
+- Keep per-pixel loops small. Test whether the ray passes near before doing
+  expensive work.
+- `.rs` files are pasted into a module, so start them with `//`, not `//!`.
 
-## 5. Effects and gameplay helpers
+## Building by hand
 
-`EffectBuilder` fills the standard sixteen-float scene-effect data block and
-its point list:
-
-```rust
-let effect = EffectBuilder::new(YOUR_SHADER)
-    .data(0, elapsed_seconds)
-    .data(1, intensity)
-    .point(world_position, 0.0)
-    .build();
-```
-
-A shader is a normal WGSL `&'static str`; abilities can define their own
-shader rather than use Starwyrm's shared menu shader. For CPU-side animation,
-`starwyrm_api::visual` includes `smoothstep`, `pulse`, `glow`, and `mix_rgb`.
-The existing `gaze`, aiming, world-edit, and explosion mechanics remain in the
-main runtime for now; use the built-in abilities as examples before exposing
-more game-specific helpers in the API.
-
-For world changes, do authoritative edits in `on_server_tick` or enqueue work
-for the built-in server. Do not mutate the client world from a visual-only
-frame hook. Check `game.integrated` when a feature only has a built-in-server
-implementation, just as the current abilities do.
-
-## 6. Weapon-style abilities
-
-A weapon is just an ability with state plus input hooks. Put its state in the
-ability's own module, start/reset it in `on_activate`, handle attack or reload
-keys in `on_key`, and return `true` for keys the weapon consumes. Use
-`on_click` for mouse actions, `on_frame` for its visuals, and `on_server_tick`
-for authoritative hits or block edits. This keeps weapon behavior isolated
-without requiring a separate inheritance system; Rust trait defaults act as
-the optional/overridable methods.
+`python3 assemble.py mods/starwyrm` (from the repo root) writes the
+`runtime.rs` the build compiles. Don't edit or commit that file.

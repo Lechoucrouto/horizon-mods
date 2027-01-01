@@ -9,48 +9,6 @@ file = "crates/horizon-client/src/game.rs"
 name = "starwyrm"
 source = "runtime.rs"
 
-[[module]]
-id = "ability-api"
-file = "crates/horizon-client/src/game.rs"
-name = "starwyrm_api"
-source = "api.rs"
-
-[[module]]
-id = "ability-registry"
-file = "crates/horizon-client/src/game.rs"
-name = "starwyrm_abilities"
-source = "abilities/registry.rs"
-
-[[module]]
-id = "ability-starwyrm"
-file = "crates/horizon-client/src/game.rs"
-name = "starwyrm_ability_starwyrm"
-source = "abilities/starwyrm.rs"
-
-[[module]]
-id = "ability-singularity"
-file = "crates/horizon-client/src/game.rs"
-name = "starwyrm_ability_singularity"
-source = "abilities/singularity.rs"
-
-[[module]]
-id = "ability-constellation"
-file = "crates/horizon-client/src/game.rs"
-name = "starwyrm_ability_constellation"
-source = "abilities/constellation.rs"
-
-[[module]]
-id = "ability-moonfall"
-file = "crates/horizon-client/src/game.rs"
-name = "starwyrm_ability_moonfall"
-source = "abilities/moonfall.rs"
-
-[[module]]
-id = "ability-unmaking"
-file = "crates/horizon-client/src/game.rs"
-name = "starwyrm_ability_unmaking"
-source = "abilities/unmaking.rs"
-
 [[injection]]
 id = "keys"
 kind = "HEAD"
@@ -92,9 +50,3 @@ bindings = [
     { name = "button", ty = "winit::event::MouseButton", value = "button" },
     { name = "pressed", ty = "bool", value = "pressed" },
 ]
-
-[[module]]
-id = "ability-echo-chamber"
-file = "crates/horizon-client/src/game.rs"
-name = "starwyrm_ability_echo_chamber"
-source = "abilities/echo_chamber.rs"
