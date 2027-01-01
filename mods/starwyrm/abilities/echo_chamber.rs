@@ -24,8 +24,8 @@ impl Ability for EchoChamber {
     }
 
     fn on_key(_game: &mut Game<'_>, _key: KeyCode) -> bool {
-        // Consume the key press when the ability is used
-        true
+        // No key is bound to Echo Chamber yet; let the runtime handle it.
+        false
     }
 
     fn on_server_tick(_game: &mut Game<'_>) {
